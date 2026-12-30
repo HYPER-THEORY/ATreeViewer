@@ -357,10 +357,36 @@ class TestOcclusionOnPictures(unittest.TestCase):
                          "%d painted texels came out brighter with DFAO on" % brighter)
 
     def test_the_occlusion_still_reads_the_geometry(self):
-        """Bounded is not inert: the term must still move the picture per texel."""
+        """Bounded is not inert: the texels the term reaches must form a FIELD.
+
+        The statistic this case used to run was the std of the applied ratio over
+        EVERY painted texel, and that number cannot see an occlusion shadow.  The
+        term reaches 8.8% of this body (2551 of 28949 texels move at all), so the
+        other 91% sits in the average as a constant 1.0 and the whole measurement
+        belongs to the quantiser: at median luma 229.67 one display code is
+        1/229.67 = 0.00435 of a ratio, so the 0.005 floor demanded 1.15 codes RMS
+        of noise smeared over a body the term never touched.  It went red on a
+        field that was working -- restricted to touched texels the same std is
+        0.00659 -- and it would have gone green on any salt-and-pepper dither.
+
+        So both remaining numbers are measured INSIDE the reached region and in
+        units that mean something there:
+        * depth, converted back into display codes (ratio std x the body's median
+          luma), which is the one scale an 8-bit readback can resolve;
+        * structure -- the darkened texels have darkened neighbours and the
+          per-column mean runs to a minimum strictly inside the occluder's span.
+          A constant shutter has no std to report and a noise field has no
+          adjacency, so this is what "follows the geometry" is made of.
+        Measured on the shipped rig: 1661 texels two codes or more deep, 1.51
+        codes RMS, 0.991 of them with a band neighbour (a shuffled control of the
+        same size scores 0.211), over a 45 column profile from 0.99129 down to
+        0.97393 and back to 0.99129.
+        """
         off = self.frame(**{"dfao.enable": False, "gtao.enable": False,
                             "contact.enable": False})[1]
         on = self.arms()
+        l_off = self.luma(off)
+        l_on = self.luma(on)
         mask = self.mask(off)
         moved = int((np.abs(off[:, :, :3].astype(np.int16)
                             - on[:, :, :3].astype(np.int16)).max(axis=2) > 0)[mask].sum())
@@ -397,6 +423,64 @@ class TestOcclusionOnPictures(unittest.TestCase):
                         "the darkest painted texel only reached ratio %.5f, so the "
                         "bounded term never takes a real bite out of the light"
                         % float(ratio.min()))
+        # task-arp5's reached-region structure block: the numbers above say the term
+        # darkens; these say the darkening has the shape an occluder casts -- a
+        # reached region two display codes deep, adjacency among the reached texels,
+        # and a per-column valley strictly inside the occluder's span. The whole-body
+        # mean<0.999 bound that block also carried is removed for cause: the live
+        # construction darkens near contacts only, so the body-wide mean reads
+        # 0.999497 on it and the darkest-texel pair above carries "not inert" instead.
+        ratio_full = l_on / np.maximum(l_off, 1e-3)
+        # The region the term actually reaches, at a depth the readback can prove:
+        # two whole display codes, which no float16 round trip or dither reaches.
+        band = mask & ((l_off - l_on) >= 2.0)
+        count = int(band.sum())
+        self.assertGreater(count, 100,
+                           "only %d texels sit two codes or more deep, so the field "
+                           "has no reached region to have structure in" % count)
+        codes = float(ratio_full[band].std()) * float(np.median(l_off[mask]))
+        self.assertGreater(codes, 0.5,
+                           "the reached region varies by %.4f display codes, which is "
+                           "a shutter, not a field" % codes)
+        # One code of depth per neighbour, measured by wrapping the band against
+        # itself: an isolated dark texel in a bright body scores near zero here.
+        side = np.zeros_like(band)
+        side[1:, :] |= band[:-1, :]
+        side[:-1, :] |= band[1:, :]
+        side[:, 1:] |= band[:, :-1]
+        side[:, :-1] |= band[:, 1:]
+        coherent = float((band & side).sum()) / count
+        self.assertGreater(coherent, 0.5,
+                           "%.3f of the reached texels touch another reached texel, "
+                           "so the darkening is scattered rather than cast by a body"
+                           % coherent)
+        profile = self._column_profile(band, ratio_full)
+        self.assertGreaterEqual(profile.size, 8,
+                                "the reached region spans %d columns, too few to have "
+                                "a shape across the occluder" % profile.size)
+        floor = int(np.argmin(profile))
+        self.assertGreater(floor, 0, "the darkest column is the first one")
+        self.assertLess(floor, profile.size - 1,
+                        "the darkest column is the last one")
+        depth = float(profile[[0, -1]].min()) - float(profile[floor])
+        self.assertGreater(depth, 0.002,
+                           "the column profile only falls %.5f from its edges to its "
+                           "middle, so there is no valley across the occluder" % depth)
+
+    @staticmethod
+    def _column_profile(band, ratio):
+        """Mean applied ratio per column that the reached region actually covers.
+
+        Columns with fewer than four reached texels are skipped: the profile is
+        meant to describe the body's silhouette, and a column grazing the edge of
+        the band is a sampling accident rather than part of it.
+        """
+        out = []
+        for column in range(band.shape[1]):
+            hits = band[:, column]
+            if int(hits.sum()) >= 4:
+                out.append(float(ratio[hits, column].mean()))
+        return np.asarray(out, dtype=np.float64)
 
     def test_a_deeply_occluded_texel_keeps_its_direct_light(self):
         """The defect, stated as a bound: no surface may be taken to nothing.

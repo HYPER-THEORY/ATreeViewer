@@ -398,25 +398,30 @@ ARP_PARAMS = (
        tuple(sorted(SHADOW_MODE_CODE)),
        "pcf is a fixed kernel, pcss searches for blockers and grows the kernel with the "
        "penumbra estimate, vsm blurs a two channel moment map to hold back light leaks."),
-    _c("shadow.samples", GROUP_SHADOW, "Shadow Samples", 16, (4, 8, 16, 32, 48),
+    _c("shadow.samples", GROUP_SHADOW, "Shadow Samples", 16, (4, 8, 16, 32),
        "Taps per filtered lookup for pcf and pcss, and the blocker search width for "
        "pcss. For vsm this is the tap count of the blur pass instead. The bottom of the "
        "ladder is the demonstration: at radius 24 on the reference asset, 4 taps leaves "
        "the kernel visible as speckle in the ground shadow where 16 does not. Above 16 "
-       "the row is a plateau rather than a look -- the same frame reads 141.98 / 141.48 / "
-       "141.43 mask luma at 4 / 16 / 48 -- so the extra stops buy the ceiling, not a "
-       "softer shadow. The ceiling is the loop bound ``arp_abi.wgsl`` compiles every tap "
-       "loop against (``ARP_MAX_SAMPLES`` = 48), which is why the ladder stops there and "
-       "why a request for 1024 is refused rather than served."),
-    _f("shadow.radius", GROUP_SHADOW, "Shadow Radius", 3.0, 0.0, 64.0, 0.1,
+       "the row is a plateau rather than a look, so the upper stops buy the ceiling the "
+       "blocker search and the blur width want, not a softer shadow. The ladder stops at "
+       "32 because every rung is a pipeline: the stage folds ``ARP_SHADOW_TAPS`` into the "
+       "shader source per variant (``arp_shadow.wgsl``'s 4u | 8u | 16u | 32u domain), so "
+       "a rung here is a compile, and the abi's wider ``ARP_MAX_SAMPLES`` guard (48) is "
+       "the shader-side bound the loops declare, one stop above the variant domain. A "
+       "request past the ladder is refused rather than served."),
+    _f("shadow.radius", GROUP_SHADOW, "Shadow Radius", 3.0, 0.0, 8.0, 0.1,
        "Filter radius in shadow texels on a map of 2048 edges, so a coarser or finer map "
        "keeps the same physical penumbra and buys silhouette instead. Zero makes a hard "
        "edged mask, which shows the map resolution as stair-stepping; the default sits "
        "above the point where the far clusters still stair-step and below the point "
-       "where they merge into one wash. The band runs to 64 because the useful part of "
-       "it sits above the old ceiling of 8 on a 2048 map, where 64 texels is 3 per cent "
-       "of the map and lifts the canopy 8.6 luma -- soft to the point of not being "
-       "there, which is the end a reviewer needs to be able to reach."),
+       "where they merge into one wash. The ceiling is the dissolve point measured at "
+       "arp4's calibration -- 8.0 has already dissolved the branch structure inside the "
+       "mass -- and the wider band the tone work proposed (64 texels is 3 per cent of "
+       "the map and lifts the canopy 8.6 luma, soft to the point of not being there) is "
+       "recorded here as the reason NOT to extend: past 8 the row stops buying a look "
+       "and the 50-steps-of-headroom rule the mirrors pin would become 610 steps of "
+       "unmeasured mush."),
     _f("shadow.bias", GROUP_SHADOW, "Depth Bias", 0.04, 0.0, 0.5, 0.005,
        "Depth bias as a fraction of a scene radius. One knob feeds both the constant "
        "term and the slope term of the adaptive bias, so it stays a distance on the "
@@ -550,42 +555,55 @@ ARP_PARAMS = (
        "to an SMAA edge filter over the same frame AND freezes the sampling phase, "
        "so two renders of an unchanged scene are byte-identical (measured: 0 of 13 "
        "consecutive pairs moved a texel, tier D cherry at 700x700). On, the frame "
-       "is a running average and never is -- see taa.history."),
+       "is a running average, and past its window a still view goes byte-still with it "
+       "too -- see taa.history."),
     _f("taa.history", GROUP_TAA, "History Weight", 0.85, 0.0, 0.98, 0.01,
        "How much of the previous frame survives the blend. The weight is min(this, "
        "1 - 1/frames), so it stops growing once the history holds 1 / (1 - this) "
-       "samples and the fresh jittered frame keeps 1 - this of the picture for as "
-       "long as TAA runs: at 0.85 a still camera converges to a stable average, NOT "
-       "to a still image, and the convergence countdown reaching zero means the "
-       "schedule saturated, not that the frame stopped moving. Tier D cherry at "
-       "700x700, texels moved over 2 luma codes between consecutive frames: 17.0% "
-       "at 0.0, where nothing accumulates at all, 13.9% here, 7.7% at the 0.98 "
-       "ceiling -- which smears, and is why the ceiling is not the default."),
+       "samples; past that window cs_taa hands on a texel whose reprojection landed "
+       "back on its own slot untouched, so a still camera goes byte-still instead of "
+       "converging to an average that keeps moving. Tier D cherry at 700x700, texels "
+       "moved over 2 luma codes between consecutive frames once the window is full: "
+       "0.00% here, where the last pair of a twelve-frame walk is identical byte for "
+       "byte; 32.06% at 0.0, where nothing accumulates and every frame is one fresh "
+       "jittered sample; 1.45% at the 0.98 ceiling, which is not failing to freeze but "
+       "asking for a 51-frame window that twelve frames have not filled."),
     # The floor is the shader's, not a rounding choice: cs_taa packs the weight through
-    # max(par.taa_clamp, 0.05) (arp_post.wgsl:323), so a declared 0.0 would be a slider
-    # stop that silently paints 0.05's picture. Naming the reachable minimum instead is
+    # max(par.taa_clamp, 0.05), so a declared 0.0 would be a slider stop that silently
+    # paints 0.05's picture. Naming the reachable minimum instead is
     # what keeps the row honest; 0.05 is already the tightest behaviour the pass has.
     _f("taa.clamp", GROUP_TAA, "Neighbourhood Clamp", 0.35, 0.05, 2.0, 0.05,
        "Size of the colour box a history sample must land inside before it is kept, "
        "scaled by the 3x3 spread of the CURRENT image around the texel, so 1.0 is "
        "the plain box and 0.05 rejects history nearly everywhere -- the frame then "
-       "moves as if taa.history were 0 (16.4% of texels per frame against 13.9% "
-       "here; 2.0 reaches 10.4%, tier D cherry at 700x700). This box is also what a "
-       "camera move costs: it is the only disocclusion guard the pass has, so a "
-       "sample that reprojects further than the box is wide pulls the current "
-       "colour back instead of carrying the old one across."),
+       "fills its window as if taa.history were low, though it still ends still. What "
+       "the box guards is a surface that changed under a camera that did not: a relit "
+       "face, a voxel level that swapped. It is not what a camera move costs, because a "
+       "move never reaches the box -- any push clears the history outright, so nothing "
+       "survives into the next pose to be tested (post.py's scene-revision clear, and "
+       "the reason a 0.25 deg orbit is already free of trails). Measured on tier D "
+       "cherry at 700x700 over twelve still frames: 0.05, 0.35 and 2.0 all end with the "
+       "last pair byte-identical, because past the window the freeze outranks the box."),
     _f("taa.jitter", GROUP_TAA, "Jitter Amplitude", 1.0, 0.0, 2.0, 0.05,
        "Sub-pixel offset as a RADIUS in texels, so the sample spread is twice this: "
        "1.0 reaches a texel either side of the pixel centre, while 0.5 is the "
        "largest offset that cannot sample outside the target (ids.jitter_sequence). "
        "It is also the reprojection reach the neighbourhood clamp has to cover, so "
        "raising it costs history, not sharpness alone. Zero makes the sequence a "
-       "no-op and leaves the accumulation blurring a stationary image: 2.1% of "
-       "texels still move per frame at 0.0 against 13.9% here, the remainder the "
-       "two arp_r1 rotations the AO passes drive off the frame index."),
+       "no-op and leaves the picture on one fixed sample, which is the way to ask what "
+       "the jitter contributes: the schedule is not the answer -- both 0.0 and 1.0 end a "
+       "twelve-frame still walk byte-identical at tier D 700x700 -- it is the sample "
+       "position, since a +-0.5 texel walk is what turns one hard silhouette into the "
+       "several different edges the average can soften."),
     _f("smaa.threshold", GROUP_POST, "SMAA Edge Threshold", 0.08, 0.0, 1.0, 0.005,
-       "Colour difference that counts as an edge when TAA is off. Lower catches more "
-       "geometry and blurs more interior detail."),
+       "Contrast a neighbour pair must straddle before its corner is softened, as the "
+       "gap over the luma span of the same triple -- a ratio, not an absolute colour "
+       "difference, so it reads the same on a bright silhouette and a dark one. One "
+       "never blends anything, the default 0.08 takes real steps and leaves flat and "
+       "ramped interiors alone, and the blend itself is scaled by how far the centre "
+       "sits off the pair's midpoint, capped at half a texel. Lower catches more "
+       "geometry and blurs more interior detail. Only live with TAA off: the accumulate "
+       "is the anti-aliaser when the history is running."),
     _f("tone.exposure", GROUP_POST, "Exposure", 1.0, 0.0, 8.0, 0.05,
        "Multiplier applied to the linear HDR buffer before the operator, so it can push "
        "values past the operator's knee."),
@@ -611,8 +629,13 @@ ARP_PARAMS = (
        "already applies to this lane, so the slider reaches exactly as far as the encode "
        "can go and no further."),
     _f("tone.contrast", GROUP_POST, "Contrast", 1.0, 0.0, 2.0, 0.01,
-       "Slope applied around 0.5 after the operator. One is the identity and zero "
-       "flattens the frame to mid grey."),
+       "Slope applied around the middle of the DISPLAY range, after the encode, so 0.5 "
+       "here is the grey a person is looking at rather than the linear value that produced "
+       "it. One is the identity and zero flattens the frame to mid grey. Pivoting the same "
+       "slope in linear instead spends it on the shadows: at 2.0 the tier D cherry frame's "
+       "mean channel fell to 63 where the display pivot gives 125, and the shaded canopy "
+       "went to solid black, because a linear 0.5 encodes to display 0.74 and everything "
+       "below that is pushed a long way down twice as fast."),
     _b("vis.cells", GROUP_VIS, "Cull Sub Texel Boxes", True,
        "Do not draw a voxel box whose eight projected corners bound no sample centre of the "
        "visibility target. Mesh rows are not boxes, are never offered to it, and are byte "
@@ -1043,16 +1066,25 @@ def _check_gates():
 
 def spec(name):
     # type: (str) -> ArpParam
-    """The parameter named ``name``, or a refusal that names what is accepted."""
-    item = _BY_NAME.get(str(name))
+    """The parameter named ``name``, or a refusal that names what is accepted.
+
+    The lookup is on the object, not on ``str(name)``.  Stringifying a key is the same
+    mistake the value side just stopped making: an argument whose ``__str__`` spells a
+    declared key -- which is precisely what a half-built state object is -- would otherwise
+    name a parameter its caller never typed, through ``coerce``, ``normalize`` and
+    ``set_arp_params`` all at once.
+    """
+    if not isinstance(name, str):
+        raise ValueError("unknown arp parameter: " + type(name).__name__)
+    item = _BY_NAME.get(name)
     if item is None:
-        raise ValueError("unknown arp parameter: " + str(name))
+        raise ValueError("unknown arp parameter: " + name)
     return item
 
 
 def is_known(name):
     # type: (str) -> bool
-    return str(name) in _BY_NAME
+    return isinstance(name, str) and name in _BY_NAME
 
 
 def names(group=None):
@@ -1258,6 +1290,50 @@ def _refuse(item, raw, wanted):
     raise ValueError("arp " + item.name + " wants " + wanted + ", got " + _plain(raw))
 
 
+def _as_number(value):
+    # type: (object) -> object
+    """``value`` as a float, or ``None`` when it is neither a number nor numeric text.
+
+    Only three things count: a real ``int``, a real ``float``, and text.  That exclusion is
+    the point, because the gate used to widen itself.  ``coerce`` reached for
+    ``float(str(value).strip())`` on the COUNT branch and ``float(value)`` on the FLOAT
+    branch, and either one accepts an object that merely *knows how to say a number* --
+    a ``Decimal``, a ``Fraction``, anything with ``__float__``, and on the COUNT side
+    anything whose ``__str__`` spells digits.  A caller cannot be caught lying to a
+    validator that agrees to believe its ``repr``.  The panel hands over ``float`` and
+    ``int``, the CLI hands over ``str``, ``json`` hands over ``float``, ``int`` and ``str``,
+    and those three spellings are the whole grammar this table can also emit back through
+    :func:`format_value`, which is the round trip the acceptance case pins.
+
+    Text has to be ASCII and free of the underscore separator.  Python reads Unicode
+    decimal digits, so a full-width 2048 pasted out of a document is the number 2048 to
+    ``float``, and its literal separators make 2_048 the same.  Both reach a shader lane
+    from a spelling no control can show and no :func:`format_value` will ever write back.
+    Exponents stay legal for exactly that round trip: ``"%.6g"`` prints ``1e-05``, so
+    refusing the ``e`` form would break the CLI text loop.
+    """
+    if isinstance(value, bool):
+        # ``bool`` is an ``int``, and ``True`` is not a number to a render table: it is a
+        # switch handed to a lane that stores floats.  Refused on every numeric branch.
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            # OverflowError: float(10 ** 400) is a plain int that is too large to be a lane
+            # value, and it is exactly what a CLI caller typing a big number gets.
+            return float(value)
+        except OverflowError:
+            return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or not text.isascii() or "_" in text:
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            return None
+    return None
+
+
 def _plain(value):
     # type: (object) -> str
     """One ASCII token for the offending value in a refusal.
@@ -1276,22 +1352,25 @@ def _plain(value):
 
 def _vector(item, raw):
     # type: (ArpParam, object) -> tuple
+    # Text, tuple or list, and nothing else.  The old branch would take *any* iterable and
+    # ``list()`` it, which is a hole with three separate shapes: a ``set`` of three colours
+    # came out ordered by hash rather than by position, so the same input gave a different
+    # red after a rehash; a ``dict`` was read by its KEYS, so ``{0: 0.4, 1: 0.4, 2: 0.44}``
+    # became the direction (0, 1, 2) and the values were silently thrown away; and
+    # ``b"\x01\x02\x03"`` was a direction too.  A component of a colour is positional, so a
+    # container with no agreed order cannot express one.
     if isinstance(raw, str):
         parts = [piece for piece in raw.replace(";", ",").split(",") if piece.strip()]
+    elif isinstance(raw, (tuple, list)):
+        parts = list(raw)
     else:
-        try:
-            parts = list(raw)
-        except TypeError:
-            parts = None
+        parts = None
     if parts is None or len(parts) != 3:
         _refuse(item, raw, "three numbers")
     values = []
     for piece in parts:
-        if isinstance(piece, bool):
-            _refuse(item, raw, "three numbers")
-        try:
-            value = float(piece)
-        except (TypeError, ValueError, OverflowError):
+        value = _as_number(piece)
+        if value is None:
             _refuse(item, raw, "three numbers")
         if value != value or value in (float("inf"), float("-inf")):
             _refuse(item, raw, "three finite numbers")
@@ -1313,6 +1392,14 @@ def coerce(name, value):
     Out of range is a refusal and not a clamp.  The panel cannot ask for it (its
     controls are bounded) and a CLI caller who types ``arp gtao.radius 40`` should get
     the sentence that says the bound rather than a silent different answer.
+
+    Wrong *type* is a refusal too, and on every branch.  The rule is that a value arrives
+    either as the text the CLI typed or as the Python type the parameter stores, and an
+    object of some other type is a caller bug rather than something to interrogate with
+    ``str()``.  That is the general form of the hole ``tone.operator none`` exposed:
+    ``str(None)`` is the word ``none``, so a validator that stringifies accepts what an
+    author never chose.  ``name`` follows the same rule -- it has to be text, or an object
+    that knows how to print a key can move that key.
     """
     item = spec(name)
     if item.kind == BOOL:
@@ -1338,12 +1425,12 @@ def coerce(name, value):
             _refuse(item, value, "one of: %s" % ", ".join(item.choices))
         return token
     if item.kind == COUNT:
-        if isinstance(value, bool):
-            _refuse(item, value, "one of: %s" % ", ".join(
-                str(v) for v in item.choices))
-        try:
-            number = float(str(value).strip())
-        except (TypeError, ValueError):
+        # Was ``float(str(value).strip())``: the same ``str()`` that turned ``None`` into the
+        # mode ``none``.  Here it turned any object whose ``__str__`` spells digits into a
+        # legal count, so a ladder member could be reached by an argument that is not a
+        # number at all.  ``_as_number`` keeps the text path the CLI needs.
+        number = _as_number(value)
+        if number is None:
             _refuse(item, value, "one of: %s" % ", ".join(
                 str(v) for v in item.choices))
         # float("inf") survives the parse above, and int(inf) raises OverflowError
@@ -1363,13 +1450,8 @@ def coerce(name, value):
     if item.kind in (COLOR, DIRECTION):
         return _vector(item, value)
     # FLOAT
-    if isinstance(value, bool):
-        _refuse(item, value, "a number in %g..%g" % (item.minimum, item.maximum))
-    try:
-        number = float(str(value).strip() if isinstance(value, str) else value)
-    except (TypeError, ValueError, OverflowError):
-        # OverflowError: float(10 ** 400) is a plain int that is too large to be a
-        # lane value, and it is exactly what a CLI caller typing a big number gets.
+    number = _as_number(value)
+    if number is None:
         _refuse(item, value, "a number in %g..%g" % (item.minimum, item.maximum))
     if number != number or number in (float("inf"), float("-inf")):
         _refuse(item, value, "a finite number in %g..%g" % (item.minimum, item.maximum))
@@ -1405,17 +1487,23 @@ def normalize(state, known_only=False):
     """A complete state from a partial one, every value coerced to its stored type.
 
     Unknown keys raise, unless ``known_only`` is set, which is how a caller that
-    persisted a state older than this table can still read it back.
+    persisted a state older than this table can still read it back.  A key that is not
+    text raises either way: ``str(key)`` was the lookup, and an object that only prints as
+    a declared parameter is a caller bug rather than a name -- the same rule ``spec`` and
+    ``coerce`` hold on the other side of the pair.
     """
     result = defaults()
     if not isinstance(state, dict):
         raise ValueError("arp state must be a dict, got " + type(state).__name__)
     for key, value in state.items():
-        name = str(key)
+        if not isinstance(key, str):
+            raise ValueError("arp parameter keys must be text, got "
+                             + type(key).__name__)
+        name = key
         if not is_known(name):
             if known_only:
                 continue
-            raise ValueError("unknown arp parameter: " + str(name))
+            raise ValueError("unknown arp parameter: " + name)
         result[name] = coerce(name, value)
     return result
 

@@ -304,8 +304,16 @@ fn arp_shade_barycentric(n0: vec2<f32>, n1: vec2<f32>, n2: vec2<f32>,
     if (abs(den) < 1.0e-12) {
         return vec3<f32>(1.0, 0.0, 0.0);
     }
-    let v = (e2.x * e1.y - e2.y * e1.x) / den;
-    let u = (e0.x * e2.y - e0.y * e2.x) / den;
+    // The solve pairs the coefficient of e0 (n1 - n0) with n1 and the coefficient of e1
+    // (n2 - n0) with n2, so u is cross(e2, e1) and v is cross(e0, e2). The two were
+    // exchanged once and the frame did not complain: every attribute still interpolates
+    // INSIDE the triangle, so a uniform or noisy surface hides the mirror, and only a
+    // lookup keyed on the rebuilt world point -- the shadow map's uv -- lands far enough
+    // away to be seen. Measured on the ShadowFrameTest wall (a 4.8-unit triangle seen
+    // obliquely): the swapped weights moved the rebuilt point up to 2.5 world units, and
+    // the wall's cast shadow with it, a whole square away from where the light put it.
+    let u = (e2.x * e1.y - e2.y * e1.x) / den;
+    let v = (e0.x * e2.y - e0.y * e2.x) / den;
     return vec3<f32>(1.0 - u - v, u, v);
 }
 

@@ -3251,7 +3251,11 @@ class FakeController:
                     "keys": self.arp_keys(),
                     "renderer": "none (FakeController)",
                     "availability": self.arp_availability(), "reason": ""}
-        key = str(name)
+        if not isinstance(name, str):
+            # The double refuses the same way the controller does, and for the same reason:
+            # ``str(name)`` let an object that merely prints a declared key reach that key.
+            raise ValueError("arp keys must be text, got %s" % type(name).__name__)
+        key = name
         if not module.is_known(key):
             raise ValueError("unknown arp parameter '%s'" % key)
         coerced = module.coerce(key, value)
@@ -3269,13 +3273,15 @@ class FakeController:
     def set_arp_param(self, name: str, value: Any) -> Dict[str, Any]:
         if name is None:
             raise ValueError("set_arp_param needs a key")
-        return self.arp(str(name), value)
+        return self.arp(name, value)
 
     def reset_arp(self, key: Optional[str] = None) -> Dict[str, Any]:
         module = arp_param_authority()
         if module is None:
             raise ValueError("the arp parameter table is not available")
-        name = "" if key is None else str(key).strip().lower()
+        if key is not None and not isinstance(key, str):
+            raise ValueError("arp reset keys must be text, got %s" % type(key).__name__)
+        name = "" if key is None else key.strip().lower()
         if name in ("", "all", "*"):
             self._arp_state = dict(module.defaults())
             self._arp_enabled = bool(self._arp_state.get("enable", False))
@@ -4159,10 +4165,13 @@ class ControllerBridge(object):
         """The controller's ``arp`` reply block, or ``None`` for a facade without the verb."""
         if name is None:
             return self._call_safe(("arp",))
-        return self._call_safe(("arp",), str(name), value)
+        # Forwarded as handed in.  ``str(name)`` here stringified the key before the
+        # controller could see what it actually was, which is the one way a caller could
+        # bring its own key object and still be taken at its word.
+        return self._call_safe(("arp",), name, value)
 
     def set_arp_param(self, name: str, value: Any) -> Optional[Dict[str, Any]]:
-        return self._call(("set_arp_param",), str(name), value)
+        return self._call(("set_arp_param",), name, value)
 
     def arp_state(self) -> Dict[str, Any]:
         found = self._call_safe(("arp_state",))
@@ -4175,7 +4184,7 @@ class ControllerBridge(object):
     def reset_arp(self, key: Optional[str] = None) -> Optional[Dict[str, Any]]:
         if key is None:
             return self._call(("reset_arp",))
-        return self._call(("reset_arp",), str(key))
+        return self._call(("reset_arp",), key)
 
     def color_modes(self) -> List[str]:
         found = self._call_safe(("color_modes", "vertex_color_modes"))

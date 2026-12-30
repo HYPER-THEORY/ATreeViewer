@@ -3031,7 +3031,12 @@ class HeadlessController(object):
         module, _reason = self._arp_owner()
         if name is None:
             return self._arp_reply()
-        key = str(name).strip()
+        # Not ``str(name)``: a key has to be text the caller chose.  Stringifying let an
+        # argument whose ``__str__`` spells a declared key move that key from the console
+        # door, which is the same hole ``params.coerce`` had on the value side.
+        if not isinstance(name, str):
+            raise CommandError("arp keys must be text, got %s" % type(name).__name__)
+        key = name.strip()
         if key not in self.arp_keys():
             raise CommandError(
                 "unknown arp parameter '%s'; arp takes %d keys, 'arp' lists them"
@@ -3085,7 +3090,9 @@ class HeadlessController(object):
         if gap:
             raise CommandError(gap)
         module, _reason = self._arp_owner()
-        name = "" if key is None else str(key).strip().lower()
+        if key is not None and not isinstance(key, str):
+            raise CommandError("arp reset keys must be text, got %s" % type(key).__name__)
+        name = "" if key is None else key.strip().lower()
         whole = name in ("", "all", "*")
         if not whole and name not in self.arp_keys():
             raise CommandError(

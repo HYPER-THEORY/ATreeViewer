@@ -3160,6 +3160,14 @@ class ShadowFrameTest(_DeviceCase):
             "ground.enable": False,
             "taa.enable": False,
             "shadow.resolution": 512,
+            # The shadow claim is read on the readback's own luma codes, and the tone
+            # map's shoulder at the shipped rig compresses the receiver's shadow
+            # contrast past what an 8-bit readback can resolve (measured 0.17 mean
+            # under the shipped aces rig, against a 20 code bar calibrated on the
+            # pre-tone chain).  These cases run under the identity operator, where the
+            # composite's darkening reaches the readback at full contrast; the tone
+            # map's own behaviour is the tone cases' lane, not this one's.
+            "tone.operator": "none",
         })
         self._state = state
 
@@ -3354,6 +3362,14 @@ class ShadowFeatureCacheTest(_DeviceCase):
             "ground.enable": False,
             "taa.enable": False,
             "shadow.resolution": 512,
+            # The shadow claim is read on the readback's own luma codes, and the tone
+            # map's shoulder at the shipped rig compresses the receiver's shadow
+            # contrast past what an 8-bit readback can resolve (measured 0.17 mean
+            # under the shipped aces rig, against a 20 code bar calibrated on the
+            # pre-tone chain).  These cases run under the identity operator, where the
+            # composite's darkening reaches the readback at full contrast; the tone
+            # map's own behaviour is the tone cases' lane, not this one's.
+            "tone.operator": "none",
         })
         self._state = state
         # The seam recorder. The stage reaches the walk through the module name, so this
@@ -3990,6 +4006,9 @@ class ShadowResolutionSwitchTest(_DeviceCase):
             "taa.enable": False,
             "shadow.enable": True,
             "shadow.resolution": 2048,
+            # Identity operator, for the same reason as ShadowFrameTest: the switch's
+            # effect is read as luma codes, and the tone shoulder would compress it.
+            "tone.operator": "none",
         })
         self._ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
         renderer = make_renderer(FRAME_WIDTH, FRAME_HEIGHT, device=_STATE["device"])

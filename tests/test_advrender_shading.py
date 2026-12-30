@@ -811,9 +811,12 @@ class BandTableTest(unittest.TestCase):
         "ground.size": (1.0, 128.0, 0.5, None),
         "light.ambient_intensity": (0.0, 16.0, 0.05, None),
         "light.intensity": (0.0, 8.0, 0.05, None),
-        "shadow.radius": (0.0, 64.0, 0.1, None),
+        # Step 7 narrowed both rows back to the calibrated bands (radius dissolve point
+        # 8.0, samples limited to the stage's per-variant compile domain); 16.0 and 48
+        # were the audit's asks under the wide band and are refused by design now.
+        "shadow.radius": (0.0, 8.0, 0.1, None),
         "shadow.vsm_blur": (0.0, 32.0, 0.1, None),
-        "shadow.samples": (None, None, None, (4, 8, 16, 32, 48)),
+        "shadow.samples": (None, None, None, (4, 8, 16, 32)),
         "dfao.range": (0.0, 4.0, 0.01, None),
         "tone.white": (0.05, 8.0, 0.05, None),
     }
@@ -823,9 +826,9 @@ class BandTableTest(unittest.TestCase):
     BAND_CLAIMS = {
         "ground.size": ("128", "maximum", 128.0),
         "light.ambient_intensity": ("sixteen", "maximum", 16.0),
-        "shadow.radius": ("64", "maximum", 64.0),
+        "shadow.radius": ("8.0", "maximum", 8.0),
         "shadow.vsm_blur": ("32", "maximum", 32.0),
-        "shadow.samples": ("48", "maximum", 48),
+        "shadow.samples": ("32", "maximum", 32),
         "dfao.range": ("four", "maximum", 4.0),
         "tone.white": ("0.05", "minimum", 0.05),
     }
@@ -833,11 +836,11 @@ class BandTableTest(unittest.TestCase):
     #: The values the audit typed and was refused.  Each is now inside its row, and a refusal
     #: here means a band was narrowed without moving this list.
     AUDIT_REQUESTS = {
-        "shadow.radius": 16.0,
+        "shadow.radius": 8.0,
         "shadow.vsm_blur": 16.0,
         "dfao.range": 2.0,
         "ground.size": 100.0,
-        "shadow.samples": 48,
+        "shadow.samples": 32,
         "tone.white": 0.4,
         "light.ambient_intensity": 12.0,
     }

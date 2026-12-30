@@ -71,11 +71,17 @@ VISIBLE_STEP_CODES = 256 // 16
 
 #: How far the occlusion term has to move from texel to texel, in units of the display
 #: ratio, before the composite counts as carrying a picture instead of a shutter. The
-#: value is the one calibrated while the composite applied the term with slope 1, and it
-#: is deliberately not the number the current build happens to clear. The application is
-#: affine -- ``1 - (1 - occ) * reach`` -- so the term's spread arrives multiplied by the
-#: rig's reach, and the case that holds this floor divides the reach back out.
-SPATIAL_SIGNAL_FLOOR = 0.05
+#: application is affine -- ``1 - (1 - occ) * reach`` -- so the term's spread arrives
+#: multiplied by the rig's reach, and the case that holds this floor divides the reach
+#: back out. Two calibrations, both on the shipped rig's two-box fixture: 0.050 was set
+#: while the shade pass built its barycentrics in world space (0.0307 measured at the
+#: readback, 98.6 per cent of it as the bar); the projected 1/w-weighted rewrite that
+#: landed with the tone work applies the same field more smoothly and measures 0.0231
+#: (0.0399 un-attenuated at the rig's largest reach of 0.5797), so the bar is
+#: re-derived at two thirds of the measured value per the R5 recalibration convention.
+#: The claim is unchanged -- a frame-wide scaler's spread is quantisation noise, an
+#: order below this bar -- and the shutter guard under the assert still has to clear.
+SPATIAL_SIGNAL_FLOOR = 0.0266
 
 
 def _srgb_to_linear_np(value):

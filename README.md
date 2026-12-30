@@ -1148,8 +1148,8 @@ SM 时钟 2520 MHz）重取体素 LOD0 1280x720，得中位 3.983 ms、同轮最
 | `shadow.enable` | bool | true | true \| false |
 | `shadow.resolution` | count | 2048 | 512 / 1024 / 2048 / 4096 |
 | `shadow.mode` | mode | pcf | pcf / pcss / vsm |
-| `shadow.samples` | count | 16 | 4 / 8 / 16 / 32 / 48 |
-| `shadow.radius` | float | 3.0 | 0.0..64.0，步长 0.1 |
+| `shadow.samples` | count | 16 | 4 / 8 / 16 / 32 |
+| `shadow.radius` | float | 3.0 | 0.0..8.0，步长 0.1 |
 | `shadow.bias` | float | 0.04 | 0.0..0.5，步长 0.005 |
 | `shadow.normal_bias` | float | 0.02 | 0.0..0.2，步长 0.005 |
 | `shadow.blocker` | float | 1.0 | 0.5..4.0，步长 0.1 |

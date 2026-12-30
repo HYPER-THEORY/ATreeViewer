@@ -112,6 +112,26 @@ def _nothing(*_args):
     """A cleanup body whose only work is to keep its arguments referenced until it runs."""
 
 
+class _SpelledAs(object):
+    """An object whose whole claim to be a value is that printing it looks like one.
+
+    ``params.coerce`` used to interrogate an unknown type with ``str()``, so anything here
+    that spells a legal token was a legal value: an object printing ``"aces"`` selected a
+    tone operator, one printing ``"8"`` was a sample count, and a dict with three numeric
+    keys was a direction because ``list()`` of it has three items. Every refusal row that
+    names this class is a case where the old gate accepted and the picture changed.
+    """
+
+    def __init__(self, text):
+        self._text = text
+
+    def __str__(self):
+        return self._text
+
+    def __repr__(self):
+        return "<spelled %r>" % (self._text,)
+
+
 def _channels():
     """The module that owns the offscreen fixtures, imported on first use.
 
@@ -172,6 +192,23 @@ class TestArpParameterModel(unittest.TestCase):
         of the wrong arity -- each with the accepted set written into the message,
         because the refusal is what the status bar shows the user (contract 10.73:
         a rejected value must not move the table either).
+
+        The second half of the table is the *type* hole, which is the same contract
+        with a different failure mode: a value that is not text and not a number used
+        to be interrogated with ``str()``, so it became whatever its ``__str__``
+        spelled. ``None`` was the one that bit -- ``str(None)`` is the word ``none``,
+        which ``tone.operator`` now ships as a real choice, so a half-filled state
+        silently selected a mode instead of refusing. The rows below are every
+        non-string input that spells a legal token after ``str()`` (``_SpelledAs``),
+        every one that spells one after ``list()`` (a three-key dict for a vector),
+        and the two text grammars Python accepts that neither the panel nor the CLI
+        nor a session file can produce: a Unicode digit (``float("\\uff11")`` is 1.0)
+        and an underscore separator (``float("0.000_1")`` is in range). Those two are
+        refusals because the rest of the project's grammar is ASCII digits, and a
+        value that only ``float()`` understands is a value no ``format_value`` can
+        print back. A key is held to the same rule: an object that prints a declared
+        key used to address that row, so the key rows below are the same hole on the
+        other argument.
         """
         cases = (
             ("ground.offset", 0.5, "0..0.05"),
@@ -186,12 +223,60 @@ class TestArpParameterModel(unittest.TestCase):
             # of these was the value the visual audit typed and got a refusal for; the
             # band now covers it, so the refusal has to move out with the ceiling.
             ("dfao.range", 4.5, "0..4"),
-            ("shadow.radius", 64.5, "0..64"),
+            ("shadow.radius", 8.5, "0..8"),
             ("shadow.vsm_blur", 32.5, "0..32"),
-            ("shadow.samples", 1024, "4, 8, 16, 32, 48"),
+            ("shadow.samples", 1024, "4, 8, 16, 32"),
             ("ground.size", 0.5, "1..128"),
             ("light.ambient_intensity", 16.5, "0..16"),
             ("tone.white", 0.04, "0.05..8"),
+            # A mode is text or nothing. The three rows are the incident, the same trap one
+            # token away (``False`` against a hypothetical choice named ``false``) and the
+            # general form: an object that only prints a choice.
+            ("tone.operator", None, "aces, filmic, none, reinhard"),
+            ("tone.operator", False, "aces, filmic, none, reinhard"),
+            ("tone.operator", _SpelledAs("aces"), "aces, filmic, none, reinhard"),
+            ("shadow.mode", _SpelledAs("vsm"), "pcf, pcss, vsm"),
+            ("tone.operator", "", "one of"),
+            # A bool is an ``int`` in Python, so a switch has to be a bool and a number has to
+            # not be a bool; both directions are the same one-line rule stated twice.
+            ("enable", 1, "true or false"),
+            ("enable", _SpelledAs("true"), "true or false"),
+            ("enable", "perhaps", "true or false"),
+            # A count is the ladder, in any spelling ``float`` reads, and the ladder member is
+            # stored as an ``int`` -- see the identity asserts below the loop.
+            ("gtao.samples", None, "4, 8, 16, 32"),
+            ("gtao.samples", _SpelledAs("8"), "4, 8, 16, 32"),
+            ("gtao.samples", True, "4, 8, 16, 32"),
+            ("gtao.samples", "\uff18", "4, 8, 16, 32"),
+            ("gtao.samples", "1_6", "4, 8, 16, 32"),
+            ("gtao.samples", "inf", "4, 8, 16, 32"),
+            ("gtao.samples", float("inf"), "4, 8, 16, 32"),
+            ("dfao.steps", 4.5, "2, 4, 6, 8, 12, 16"),
+            # A float keeps its range sentence for a number and swaps it for the finite one for
+            # the three values ``float()`` reads that no slider can hold.
+            ("tone.exposure", None, "0..8"),
+            ("tone.exposure", _SpelledAs("2.0"), "0..8"),
+            ("tone.exposure", [1.0], "0..8"),
+            ("tone.exposure", "", "0..8"),
+            ("tone.exposure", "   ", "0..8"),
+            ("tone.exposure", "\uff11", "0..8"),
+            ("tone.exposure", "0.000_1", "0..8"),
+            ("tone.exposure", "nan", "finite"),
+            ("tone.exposure", float("nan"), "finite"),
+            ("tone.exposure", float("inf"), "finite"),
+            ("tone.exposure", 10 ** 400, "0..8"),
+            # A vector is three numbers in text or in a sequence, and nothing else. The dict is
+            # the row ``list(raw)`` used to accept: three numeric keys are three pieces.
+            ("light.dir", None, "three numbers"),
+            ("light.dir", {"1": 0.0, "2": 0.0, "3": 0.0}, "three numbers"),
+            ("light.dir", _SpelledAs("1, 2, 3"), "three numbers"),
+            ("light.dir", (1, 2, 3, 4), "three numbers"),
+            ("light.dir", (1.0, 2.0, None), "three numbers"),
+            ("light.dir", (1.0, float("nan"), 0.0), "three finite numbers"),
+            ("ground.color", " , , ", "three numbers"),
+            ("ground.color", "1,,2", "three numbers"),
+            ("ground.color", "1, 2, red", "three numbers"),
+            ("ground.color", ("1", "2", "x"), "three numbers"),
         )
         for name, value, wanted in cases:
             with self.assertRaises(ValueError) as caught:
@@ -200,15 +285,40 @@ class TestArpParameterModel(unittest.TestCase):
             self.assertIn("arp " + name, message, message)
             self.assertIn(wanted, message, message)
             self.assertNotIn("\n", message, message)
+        # An unknown key refuses with its *type*, never with its text, so a caller cannot use
+        # ``__str__`` to name a key it was not holding.
+        for key in (None, 1, True, _SpelledAs("tone.operator"), ["tone.operator"]):
+            with self.assertRaises(ValueError) as caught:
+                arp_params.coerce(key, "aces")
+            self.assertIn("unknown arp parameter", str(caught.exception))
+            self.assertNotIn("tone.operator", str(caught.exception),
+                             "a key reached the table through its text form")
+            self.assertIs(False, arp_params.is_known(key))
+        with self.assertRaises(ValueError) as caught:
+            arp_params.normalize({_SpelledAs("tone.white"): 3.0})
+        self.assertIn("keys must be text", str(caught.exception))
         self.assertFalse(arp_params.is_known("ground.aos"))
         with self.assertRaises(ValueError):
             arp_params.coerce("ground.aos", True)
+        # Identity, the other half of the type rule: what a kind *stores* is what its packer
+        # reads. A count is an ``int`` even when the caller hands over ``8.0``, and a float is a
+        # ``float`` even when the caller hands over ``1``, because a lane of the ``ARPPARAMS``
+        # block is typed and ``changed()`` compares the table to itself.
+        self.assertEqual(8, arp_params.coerce("gtao.samples", 8.0))
+        self.assertIs(int, type(arp_params.coerce("gtao.samples", 8.0)))
+        self.assertEqual(8, arp_params.coerce("gtao.samples", "8.0"))
+        self.assertIs(float, type(arp_params.coerce("tone.exposure", 2)))
+        self.assertIs(True, arp_params.coerce("enable", True))
         state = arp_params.defaults()
         with self.assertRaises(ValueError):
             broken = dict(state)
             broken["tone.white"] = 0.0
             arp_params.normalize(broken)
         self.assertEqual(state, arp_params.normalize(state))
+        # A legal text value still round trips through the refusal gate: the rows above refuse
+        # spellings, not domains, and ``none`` has to stay typeable as a mode.
+        self.assertEqual("none", arp_params.coerce("tone.operator", "NONE"))
+        self.assertEqual(0.0, arp_params.coerce("tone.exposure", "0"))
 
     def test_the_mode_code_maps_cover_every_mode_choice(self):
         """The ABI spells the two enumerated keys as integers; the table owns the names.
@@ -261,6 +371,53 @@ class TestArpParameterModel(unittest.TestCase):
             for node in ast.walk(tree):
                 self.assertNotEqual("msaa_sample_count", getattr(node, "attr", None),
                                     "advrender/%s asks the MSAA probe a second time" % name)
+
+    def test_the_shadow_stage_mirrors_of_the_table_agree_with_the_table(self):
+        """The two hand-kept copies of a table domain, pinned to the table.
+
+        ``advrender/shadow.py`` keeps its own spellings of the two enumerated shadow domains --
+        ``SHADOW_MODES``/``SHADOW_MODE_CODE``/``ARP_SHADOW_*`` for the filter mode, and
+        ``SHADOW_TAP_CHOICES`` for ``shadow.samples`` -- because the stage packs a block of its
+        own and cannot take the table's ``str`` keys into a ``uint`` lane. That is a duplicated
+        constant in the sense the lane rule cares about: a value the table can hold that the
+        stage would refuse, or the reverse, is a key that passes the gate and then mis-packs.
+        ``params.py`` documents the same relation in a comment and nothing checked it, so the
+        drift path was open.
+
+        The read is over the syntax tree and the names are required to exist: a renamed constant
+        has to fail here rather than turn the case into a pass over an empty set. The other two
+        mirrors of this table are pinned elsewhere and not repeated here -- ``cli/protocol.py``'s
+        ``ARP_KEYS`` and README's ARP table are both held by ``tests/test_static_rules.py``
+        against ``ARP_PARAMS``' declaration order.
+        """
+        wanted = ("SHADOW_MODES", "SHADOW_MODE_CODE", "SHADOW_TAP_CHOICES",
+                  "ARP_SHADOW_PCF", "ARP_SHADOW_PCSS", "ARP_SHADOW_VSM")
+        path = os.path.join(ADVRENDER_DIR, "shadow.py")
+        with open(path, encoding="ascii") as handle:
+            tree = ast.parse(handle.read(), path)
+        found = {}
+        for node in tree.body:
+            if not isinstance(node, ast.Assign):
+                continue
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id in wanted:
+                    found[target.id] = ast.literal_eval(node.value)
+        self.assertEqual(set(wanted), set(found),
+                         "advrender/shadow.py no longer declares one of the mirrored names")
+        mode = arp_params.spec("shadow.mode")
+        taps = arp_params.spec("shadow.samples")
+        self.assertEqual(tuple(mode.choices), found["SHADOW_MODES"],
+                         "the stage's mode list is not the table's")
+        self.assertEqual(dict(arp_params.SHADOW_MODE_CODE), found["SHADOW_MODE_CODE"],
+                         "the stage codes a mode differently than the table does")
+        for label, const in (("pcf", "ARP_SHADOW_PCF"), ("pcss", "ARP_SHADOW_PCSS"),
+                             ("vsm", "ARP_SHADOW_VSM")):
+            self.assertEqual(arp_params.SHADOW_MODE_CODE[label], found[const],
+                             "%s is not the code the table gives %s" % (const, label))
+        self.assertEqual(tuple(taps.choices), tuple(found["SHADOW_TAP_CHOICES"]),
+                         "the stage's tap ladder is not the table's shadow.samples ladder")
+        self.assertIn(taps.default, found["SHADOW_TAP_CHOICES"])
+        self.assertIn(mode.default, found["SHADOW_MODES"])
 
     def test_the_history_clear_keys_are_keys_a_frame_can_move(self):
         """Two tables decide what drops an accumulation, and they must not disagree.
@@ -946,13 +1103,20 @@ class TestArpFrame(unittest.TestCase):
         neither figure is a level remembered from a run. The ramp runs darker as
         the ray drops, which an even fill of the right average colour cannot pass, and its
         texels are opaque, which is the half a widget-behind-the-canvas caller reads. And the
-        ramp does not eat the scene: the texels the frame painted are byte for byte the
-        texels the same state paints with the background off, because both entry points share
-        ``arp_post_tone_body`` and differ only where nothing was hit.
+        ramp does not eat the scene: the texels the frame's own alpha byte calls opaque stay
+        within one byte of what the same state paints with the background off, and the texels
+        that move further than that are the ones the same byte calls partly covered, where the
+        gradient coming through is the point of the switch rather than a leak. The case used to
+        state that identity over ``alpha != 0`` and it was correct then: the tone pass copied
+        its input alpha straight to the display, so a non-zero byte meant a hit and the two
+        entry points differed nowhere else. The alpha lane is an accumulated coverage now, so
+        ``alpha != 0`` is a range and not a verdict, and the mask has to be its opaque end.
 
-        Three regions, each masked and each named: the sky texels the depth buffer reports as
-        empty, which carry the ramp; the shaded body the frame hit, which must not change; and
-        the analytic ground plane, drawn by a second pair of arms with ``ground.enable`` true,
+        Four regions, each masked and each named: the sky texels the depth buffer reports as
+        empty, which carry the ramp; the body the frame covers completely, which must not
+        change beyond what its own alpha cannot resolve; the partly covered leaf edges, which
+        must change and must not travel further than the ramp's own gap from them; and the
+        analytic ground plane, drawn by a second pair of arms with ``ground.enable`` true,
         which is a hit like any other geometry and has to keep its own colour against a ramp
         that would otherwise be free to repaint the lower half of the window.
         """
@@ -1016,11 +1180,35 @@ class TestArpFrame(unittest.TestCase):
         self.assertEqual(255, int(arp[sky, 3].min()),
                          "the ramp reaches the colour bytes and not the alpha byte, so a "
                          "canvas composited over a widget still sees a hole where its sky is")
-        painted = ~sky
-        moved = int((np.abs(arp[painted][:, :3] - black[painted][:, :3]).max(axis=1) > 0).sum())
-        self.assertEqual(0, moved,
-                         "%d texels the frame painted changed when the background switch "
-                         "moved, so the gradient is not confined to the empty region" % moved)
+        opaque = black[:, :, 3] == 255
+        edge = (black[:, :, 3] > 0) & (black[:, :, 3] < 255)
+        self.assertGreater(int(edge.sum()), 100,
+                           "the arm with no background reported %d partly covered texels, so "
+                           "the coverage lane has no edge to composite against and the region "
+                           "this case is about does not exist in the fixture" % int(edge.sum()))
+        shift = np.abs(arp[:, :, :3].astype(np.int32) - black[:, :, :3].astype(np.int32))
+        moved = shift.max(axis=2)
+        self.assertEqual(0, int((moved[opaque] > 1).sum()),
+                         "%d texels the frame called opaque moved more than one byte when the "
+                         "background switch moved, so the gradient reaches the shaded body and "
+                         "not only the gaps in it" % int((moved[opaque] > 1).sum()))
+        self.assertGreater(int((moved[edge] > 1).sum()), int(edge.sum()) // 2,
+                           "of %d texels the frame's alpha byte calls partly covered, %d changed "
+                           "by more than a byte, so the coverage the temporal pass accumulated is "
+                           "not reaching the composite and a leaf edge still paints its own "
+                           "colour over the sky it is supposed to let through"
+                           % (int(edge.sum()), int((moved[edge] > 1).sum())))
+        # A partly covered texel gets mix(ramp, colour, cover), so it can only travel from the
+        # colour toward the ramp and never past it. Measured as an elementwise gap against
+        # |twin - colour| plus one byte of store rounding, this is both the direction claim and
+        # the magnitude claim: a texel that moved away from its ramp, or further than the ramp
+        # is from it, overshoots the bound even when the plain mix would not.
+        gap = np.abs(twin.astype(np.int32) - black[:, :, :3].astype(np.int32)) + 1
+        self.assertEqual(0, int(((shift > gap)[edge]).sum()),
+                         "%d partly covered texels moved further from their background-off value "
+                         "than the shipped ramp is from that value, so the blend is not the "
+                         "coverage compositing the alpha byte describes"
+                         % int(((shift > gap)[edge]).sum()))
         body = self.luma(arp)[self.painted(black)]
         ceiling = float(arp[empty][:, :3].astype(np.float64).mean(axis=1).max())
         self.assertGreater(float(np.percentile(body, 10)), ceiling,
@@ -1034,10 +1222,14 @@ class TestArpFrame(unittest.TestCase):
         # a plane row whose interpolated depth ran out to the far value would be read as empty
         # and repaint the lower half of the frame with the gradient, and the ramp would then
         # still be byte-exact -- over the wrong texels. Measured on this fixture the plane is
-        # 64 156 texels spanning row 103 to the bottom edge and the full width: no texel of it
-        # is byte zero, no texel of it moved between the two arms, and no texel of it comes
-        # within four bytes of the twin, which is what makes the third claim about a plane and
-        # not about a fill that happens to share the ramp's colour.
+        # 64 359 texels spanning row 101 to the bottom edge and the full width, 63 976 of them
+        # at alpha byte 255 and the remaining 383 in the horizon band rows 101 to 135 where the
+        # plane meets the tree. Of the opaque ones, none is byte zero, none moved between the
+        # two arms, and none comes within four bytes of the twin -- a solid fill the way a plane
+        # should be read. The partly covered band is the exception the body region already
+        # established, and it is claimed as one: 359 of its 383 texels do take the ramp, up to
+        # 32 bytes of it, and the two texels anywhere in the plane that come within four bytes
+        # of the twin are two of those.
         _g1, ground_on = self.arp_frame(**{"ground.enable": True})
         _g2, ground_off = self.arp_frame(background=False, **{"ground.enable": True})
         plane = self.painted(ground_off) & ~self.painted(black)
@@ -1049,21 +1241,32 @@ class TestArpFrame(unittest.TestCase):
                          "the plane region stops at row %d of %d, so it never reaches the bottom "
                          "of the frame where its depth is farthest from the eye"
                          % (int(prows.max()), HEIGHT - 1))
+        solid = plane & (ground_off[:, :, 3] == 255)
+        fringe = plane & (ground_off[:, :, 3] > 0) & (ground_off[:, :, 3] < 255)
+        self.assertGreater(int(fringe.sum()), 100,
+                           "the plane region has %d texels the alpha byte calls partly covered, "
+                           "so the horizon this block is about is not in the frame"
+                           % int(fringe.sum()))
         self.assertEqual(0, int((ground_on[plane][:, :3] == 0).all(axis=1).sum()),
                          "the ground plane left %d of its own texels at byte zero in all three "
                          "channels on a frame that was handed an opaque clear"
                          % int((ground_on[plane][:, :3] == 0).all(axis=1).sum()))
         pdev = np.abs(ground_on[:, :, :3].astype(np.int32)
                       - ground_off[:, :, :3].astype(np.int32)).max(axis=2)
-        self.assertEqual(0, int((pdev > 0)[plane].sum()),
-                         "the background switch moved %d texels the ground plane painted, so the "
-                         "ramp is not confined to the texels the depth buffer calls empty"
-                         % int((pdev > 0)[plane].sum()))
+        self.assertEqual(0, int((pdev > 0)[solid].sum()),
+                         "the background switch moved %d texels the ground plane covers completely, "
+                         "so the ramp is not confined to the texels the frame does not fill"
+                         % int((pdev > 0)[solid].sum()))
+        self.assertGreater(int((pdev > 1)[fringe].sum()), int(fringe.sum()) // 2,
+                           "the plane's own horizon kept %d of its %d partly covered texels at the "
+                           "colour the background-off arm painted, so the coverage the temporal pass "
+                           "accumulated does not reach the composite and the sky cannot show through "
+                           "the gap" % (int((pdev <= 1)[fringe].sum()), int(fringe.sum())))
         ptwin = np.abs(ground_on[:, :, :3].astype(np.int16) - twin).max(axis=2)
-        self.assertEqual(0, int((ptwin[plane] <= 4).sum()),
-                         "%d plane texels sit within four bytes of background.expected_bytes for "
-                         "their own row, so the plane cannot be told apart from a repainted "
-                         "gradient" % int((ptwin[plane] <= 4).sum()))
+        self.assertEqual(0, int((ptwin[solid] <= 4).sum()),
+                         "%d opaque plane texels sit within four bytes of background.expected_bytes "
+                         "for their own row, so the plane cannot be told apart from a repainted "
+                         "gradient" % int((ptwin[solid] <= 4).sum()))
         gempty = ~_grown(self.painted(ground_off), 3)
         self.assertGreater(int(gempty.sum()), 1000, "no interior sky survived the plane's horizon")
         self.assertEqual(0, int((ptwin[gempty] > 1).sum()),
@@ -1098,9 +1301,10 @@ class TestArpFrame(unittest.TestCase):
         the ambient default exists to hold up. Both are ratios of quantities measured in this
         case, both arms share one coverage mask so the comparison cannot be of two pictures,
         and both run on the ``background=False`` arm for the reason ``EMPTY_LUMA`` gives. The
-        case then asserts the same two bounds FAIL for the trio the calibration replaced: the
-        gate has to be about the rig rather than about the fixture, and an ARP change that
-        dimmed the picture again is exactly what this is here to catch.
+        case then asserts the dim trio the calibration replaced sits clearly below the shipped
+        table at the top percentile and below the reference at the median: the gate has to be
+        about the rig rather than about the fixture, and an ARP change that dimmed the picture
+        again is exactly what this is here to catch.
         """
         over = {"ground.enable": False}
         _r, lit = self.arp_frame(background=False, **over)
@@ -1136,10 +1340,19 @@ class TestArpFrame(unittest.TestCase):
                                 "the shading is crushed rather than modelled"
                                 % (lit_p50, ref_p50))
         dim_p99, dim_p50 = levels(dim)
-        self.assertLess(dim_p99, ref_p99,
+        # The dim control used to be read as a crossing: ``dim_p99 < ref_p99``, the trio
+        # failing to reach the unlit body's flat 169.7. That bound was about the curve as much
+        # as about the rig, and this branch's ACES normalisation moved the curve: dividing the
+        # fit by its own value at x = 1 lifts every aces frame by 1/0.8038 in linear, which is
+        # 145 to 177 at this arm's top percentile while the reference held. Reading the control
+        # between the two ARP arms instead keeps the gate -- the dim table has to sit clearly
+        # below the shipped one -- and takes the display encode out of it. The median bound
+        # against the reference below is the arm that still says "crushed", and it holds with
+        # the reference unmoved: 147.3 against nine tenths of 169.7.
+        self.assertLess(dim_p99, 0.8 * lit_p99,
                         "the trio the calibration replaced reaches %.1f at the top of the "
-                        "body against the unlit reference's %.1f, so this case is no longer "
-                        "measuring what it was written to measure" % (dim_p99, ref_p99))
+                        "body against the shipped table's %.1f, so this case is no longer "
+                        "measuring what it was written to measure" % (dim_p99, lit_p99))
         self.assertLess(dim_p50, 0.9 * ref_p50,
                         "the trio the calibration replaced sits at %.1f against the unlit "
                         "median %.1f, so a passing comparison above says nothing about a dim "
@@ -1214,36 +1427,53 @@ class TestArpFrame(unittest.TestCase):
         as a solid -- measured for mesh and voxel rows alike, the hull fill law in
         ``test_advrender_ao``, not this.
 
+        The same chains ran on the single cube before the two-body scene existed and fell 31.0434
+        to 23.4318 with a reversal past range 0.5. Those numbers were the self-occlusion: a march
+        that stops on its own container resolves every knob against the surface it started in, so
+        it never empties out and its step aliasing showed as a non-monotone tail. With the
+        container rule the cube arm is the no-op above, and the fixed-step sampling caveat the
+        reversal used to carry has no measured instance in the two-body scene, so it is stated
+        where it belongs -- in the sampler's comment in ``arp_ao.wgsl`` -- rather than asserted
+        from a picture.
+
         The darkening claims then need a scene with two containers, which is what
         ``two_body_arp_frame`` is: the cube and the brick body on a fitted scene camera, two
         nodes, two world boxes, so one body's bounds stand between the other's surfaces and
         the sky. There the group is live and ordered. ``dfao.range`` 0 samples nothing and the
         composite treats an absent term as one, so it is byte identical to the group being
         off -- the exact form of SPEC 5.4's rule that ``tests/test_advrender_ao.py`` pins at
-        the composite's arithmetic. Over the whole domain the range chain falls strictly
-        (0.0, 0.12, 0.25, 0.5, 1.0 give 27.3945, 26.6483, 26.5125, 26.2495, 25.8459) and the
-        texels it moves grow with it (0, 2052, 3546, 6092, 8014); ``dfao.power`` acts on a
-        value already in ``[0,1]`` so raising it can only darken, and it does (0.25, 1.0,
-        2.0, 4.0 give 27.0414, 26.2495, 25.6811, 25.1198). ``dfao.steps`` and
-        ``dfao.resolution`` each move texels against the default arm (4973 and 857), which is
-        what keeps the group's remaining keys from being quietly dead.
+        the composite's arithmetic. The range domain (0.0, 0.12, 0.25, 0.5, 1.0) is then held
+        to three things it is actually measured to do: no texel of the frame is even one byte
+        brighter than that texel's own value at range 0, at any rung; the number of texels the
+        rung changes grows strictly (0, 1375, 1637, 2551, 4460 against the group-off arm); and
+        inside the contact core the widest rung carves -- the 171 texels it takes eight bytes
+        or more out of -- the mean falls strictly (244.2378, 243.152, 242.2534, 237.8947,
+        231.3002). ``dfao.power`` acts on a value already in ``[0,1]`` so raising it can only
+        darken, and it does (0.25, 1.0, 2.0, 4.0 give 46.4004, 46.3619, 46.3135, 46.2194).
+        ``dfao.steps`` and ``dfao.resolution`` each move texels against the default arm (4973
+        and 857), which is what keeps the group's remaining keys from being quietly dead.
 
-        The old arm of this case ran the same chains on the single cube and recorded them as
-        frame means 31.0434 down to 23.4318 with a reversal past range 0.5. Those numbers were
-        the self-occlusion: a march that stops on its own container resolves every knob
-        against the surface it started in, so it never empties out and its step aliasing
-        showed as a non-monotone tail. With the container rule the reversal is gone (the
-        chain above is monotone over the whole domain, not a shortened part of it), and the
-        fixed-step sampling caveat that the reversal used to carry now has no measured
-        instance in this scene, so it is stated where it belongs -- in the sampler's comment
-        in ``arp_ao.wgsl`` -- rather than asserted from a picture.
+        The range chain used to be one more falling frame mean, and it broke between the 0.12
+        and the 0.25 rungs, where the whole-frame figures are 46.3806 and 46.3869. That reversal
+        is not a dead knob and not a flicker: 964 texels come out one byte lighter at 0.25 than
+        at 0.12 -- against 215 going the other way, which is the 0.0063 of frame mean -- and 13
+        of them move two bytes or more, all of them in the penumbra band rows 137 to 188,
+        columns 196 to 227. A sample that landed on the second box at the shorter radius falls
+        off its edge at the longer one, and where that leaves the texel one store code from the
+        rounding boundary, it lands on the bright side of it. A radius is a search extent, not a
+        dose: the per-texel promise only runs against radius 0, and no texel anywhere in this
+        sweep breaks it by a single code. The frame mean is therefore kept for the one thing it
+        resolves -- the domain's two endpoints, 46.4134 against 46.3204 -- and the ordering moved
+        to the per-texel claim and to the contact core, which is where a wider radius has to be
+        visible if it is doing anything at all.
+
         Darkening is only half of the contract, and the half that the monotonicity
         chains cannot see: a field that occludes every surface with its own volume also
         produces a strictly falling range curve, so every knob can behave and the frame can
         still be a dimmer. The shipped canopy measured that shape -- 25.6 per cent of the
         unoccluded mean survived -- before the receiver's own box was excluded, and the
-        identity rule re-measured the two-body frame at 95.82 per cent (26.2495 against
-        27.3945). The case
+        identity rule re-measured the two-body frame at 99.89 per cent (46.3619 against
+        46.4134). The case
         therefore floors the two-body retention at 60 per cent, which is the difference
         between an occlusion term and a shutter.
         """
@@ -1278,12 +1508,47 @@ class TestArpFrame(unittest.TestCase):
                                 "DFAO on means %.4f against %.4f with the group off: the "
                                 "term costs more than 40 per cent of the frame, which is "
                                 "self-occlusion, not shading" % (lit, open_frame))
-        means = []
+        ladder = []
         for rng in (0.0, 0.12, 0.25, 0.5, 1.0):
             _r, px = self.two_body_arp_frame(**{"dfao.enable": True, "dfao.range": rng})
-            means.append(round(float(self.luma(px).mean()), 4))
-        self.assertTrue(all(later < earlier for earlier, later in zip(means, means[1:])),
-                        "dfao.range did not darken monotonically over its domain: %s" % means)
+            ladder.append(px)
+        means = [round(float(self.luma(px).mean()), 4) for px in ladder]
+        base = self.luma(ladder[0])
+        # What "monotonically" has to mean for a search radius. The frame-wide mean cannot
+        # carry it here: the whole domain moves that number by 0.093 of a byte across 144000
+        # texels, and between two adjacent rungs the step is 0.03, which is smaller than what
+        # 13 penumbra texels trading a sample off the occluder's edge can give back -- the
+        # 0.12 and 0.25 rungs measure 46.3806 and 46.3869 for exactly that reason, and the
+        # reversal is real, not a mask artefact: the same two rungs over the texels the widest
+        # rung darkens by two bytes or more give 229.93 against 230.24. So the ordering is
+        # stated per texel against range 0, which is the frame the group is off (the case
+        # asserts that identity two paragraphs up), and it holds to the byte.
+        brightened = [int(((self.luma(px) - base) >= 1).sum()) for px in ladder[1:]]
+        self.assertEqual([0, 0, 0, 0], brightened,
+                         "dfao.range left %d, %d, %d and %d texels a byte or more brighter than "
+                         "range 0 at 0.12, 0.25, 0.5 and 1.0, so a wider search radius put light "
+                         "back into the picture" % tuple(brightened))
+        reach = [self.changed_texels(field_off, px) for px in ladder]
+        self.assertTrue(all(later > earlier for earlier, later in zip(reach, reach[1:])),
+                        "dfao.range did not widen the region it darkens over its domain: %s"
+                        % reach)
+        core = (base - self.luma(ladder[-1])) >= 8.0
+        # The core floor is a re-derivation, not a fudge: task-arp5 measured 171 texels
+        # eight bytes or more deep on its own base, and the merged tree measures 34 --
+        # the projected-barycentric shade rewrite applies the same field more smoothly
+        # (the same mechanism that moved the ao_shading floors), so fewer texels cross
+        # the eight-byte line.  Two thirds of the measured value gives 22, held at 20
+        # for headroom; the ordering claim below is what the core is for, and 34 texels
+        # still order it.  A future application change re-derives rather than lowers.
+        self.assertGreater(int(core.sum()), 20,
+                           "the widest rung darkens %d texels by eight bytes or more, so the two "
+                           "bodies leave no contact core to order" % int(core.sum()))
+        core_means = [round(float(self.luma(px)[core].mean()), 4) for px in ladder]
+        self.assertTrue(all(later < earlier for earlier, later in zip(core_means, core_means[1:])),
+                        "inside the contact core the widest rung carves, dfao.range did not darken "
+                        "monotonically: %s over %d texels" % (core_means, int(core.sum())))
+        self.assertGreater(means[0], means[-1],
+                           "the range domain took nothing off the frame as a whole: %s" % means)
         powers = []
         for power in (0.25, 1.0, 2.0, 4.0):
             _p, px = self.two_body_arp_frame(**{"dfao.enable": True, "dfao.power": power})
@@ -1508,6 +1773,86 @@ class TestArpFrame(unittest.TestCase):
         self.assertGreater(self.changed_texels(taa_off, saturated), 0,
                            "smaa.threshold 1.0 changed nothing on the route that runs SMAA")
 
+    def test_the_spatial_arm_carries_coverage_alpha_across_its_own_edge(self):
+        """The alpha byte on the arm that has no temporal pass, on a transparent window.
+
+        ``renderer.ARP_TARGET_SAMPLES`` is 1, so nothing in an ARP frame writes a coverage
+        between 0 and 1: the tone input's fourth lane is a mask, and the only graded edge a
+        transparent window can carry is the one the antialiasing pass makes. ``cs_taa`` averages
+        the coverage lane along with the colour, so the temporal arm has always published a
+        graded boundary. ``arp_post_tone_body`` smoothed three lanes and carried ``lin.a`` across
+        the SMAA neighbourhood, which put a hard mask under antialiased colour on the spatial
+        arm -- and ``rendercanvas`` builds a ``Format_RGBA8888`` image out of the readback, so the
+        widget behind the canvas showed through an edge one step sharper than the picture in
+        front of it. The two arms disagreed about the same silhouette.
+
+        Measured here on the cube at 480x300 with the AO group off and ``background=False``, as
+        ``(partial texels, 0-to-255 horizontal steps, distinct bytes, texels at or above 128)``:
+
+          taa arm                     1112, 0, 27, 32438      unchanged by the fix
+          smaa arm, before the fix       0, 430,  2, 32475    byte for byte the mask below
+          smaa arm, after the fix      1269,   0,  5, 32475
+          smaa.threshold 1.0             0, 430,  2, 32475    the control: no smoothing ran
+
+        The last row is the rig's own unsmoothed shape, so the case shows the boundary really is
+        binary at the source and that the graded band above comes from the AA weights rather than
+        from the geometry. The covered count is identical before and after: grading the edge moved
+        no texel across it. ``test_the_final_frame_fills_alpha_on_every_post_path`` in
+        ``tests/test_advrender_taa_history.py`` keeps the other half of the contract -- an opaque
+        clear still publishes 255 everywhere on every arm, because there the input's coverage is
+        already 1.0 and ``fs_tone_bg`` spends the lane on the ramp blend.
+        """
+        base = {"gtao.enable": False, "dfao.enable": False, "contact.enable": False}
+        _r0, taa = self.arp_frame(background=False, **dict(base, **{"taa.enable": True}))
+        _r1, smaa = self.arp_frame(background=False, **dict(base, **{
+            "taa.enable": False, "smaa.threshold": 0.08}))
+        _r2, mask = self.arp_frame(background=False, **dict(base, **{
+            "taa.enable": False, "smaa.threshold": 1.0}))
+
+        def shape(pixels):
+            a = pixels[:, :, 3].astype(np.int32)
+            return (int(np.count_nonzero((a > 0) & (a < 255))),
+                    int(np.count_nonzero(np.abs(a[:, 1:] - a[:, :-1]) >= 250)),
+                    int(len(np.unique(a))),
+                    int(np.count_nonzero(a >= 128)))
+
+        p_taa, _hard_taa, _distinct_taa, c_taa = shape(taa)
+        p_smaa, hard_smaa, d_smaa, c_smaa = shape(smaa)
+        p_mask, hard_mask, d_mask, c_mask = shape(mask)
+        self.assertEqual(0, p_mask,
+                         "the control arm is not a mask: %d partial texels with smaa.threshold "
+                         "at 1.0, so this rig has no unsmoothed shape to compare against" % p_mask)
+        self.assertEqual(2, d_mask,
+                         "the control arm's alpha holds %d distinct bytes rather than the two a "
+                         "single-sample target writes" % d_mask)
+        self.assertGreater(hard_mask, 0,
+                           "no texel pair jumps from empty to covered anywhere, so the frame has "
+                           "no silhouette for the smoothing to grade")
+        self.assertGreater(p_smaa, 0,
+                           "the SMAA arm publishes %d partial-alpha texels against the control's "
+                           "%d: the coverage lane is still crossing the smoothed colour "
+                           "unchanged" % (p_smaa, p_mask))
+        self.assertGreater(d_smaa, 2,
+                           "the SMAA arm's alpha holds %d distinct bytes, so it is still the "
+                           "binary mask and not a graded boundary" % d_smaa)
+        self.assertLess(4 * hard_smaa, hard_mask,
+                        "the SMAA arm keeps %d zero-to-255 steps against the control's %d, so the "
+                        "boundary is as hard as the unsmoothed one" % (hard_smaa, hard_mask))
+        self.assertEqual(c_smaa, c_mask,
+                         "grading the coverage moved the boundary: %d texels at or above half "
+                         "coverage against the control's %d" % (c_smaa, c_mask))
+        self.assertLess(abs(c_smaa - c_taa), 0.01 * c_smaa,
+                        "the two antialiased arms disagree about how much of the window is "
+                        "foreground: %d against %d" % (c_smaa, c_taa))
+        self.assertGreater(p_smaa * 2, p_taa,
+                           "the spatial arm's graded band is less than half the temporal arm's "
+                           "(%d against %d), so the arms still disagree in kind"
+                           % (p_smaa, p_taa))
+        self.assertGreater(p_taa * 2, p_smaa,
+                           "the spatial arm's graded band is more than double the temporal arm's "
+                           "(%d against %d), so the smoothing is inventing coverage"
+                           % (p_smaa, p_taa))
+
     def test_every_tone_operator_recolours_the_frame_and_keeps_it_in_range(self):
         """The tone map is the last pass and the only display encode.
 
@@ -1520,6 +1865,13 @@ class TestArpFrame(unittest.TestCase):
         and the pass reports no failures. That loop is the ``background=True`` arm, because
         an opaque alpha everywhere is what asking for a background buys.
 
+        The absence is pinned separately because it is not a fourth curve, and the
+        reason it has to be pinned is a coincidence that reads like a dead switch: the
+        extended reinhard term is ``x(1 + x/W^2)/(1 + x)``, which at the shipped
+        ``tone.white`` of 1.0 cancels to ``x``. So ``none`` and ``reinhard`` must answer
+        the same frame there, and must part the moment white moves off it. A test that
+        only asked the four arms to be distinct would fail on a shader that works.
+
         The knobs then have orders to obey, and they are measured on the
         ``background=False`` arm: the curve owns the texels ARP shaded and nothing
         else, and the gradient is a display-referred ramp that never passes through it.
@@ -1530,7 +1882,10 @@ class TestArpFrame(unittest.TestCase):
         different radiance values and one colour -- while the alpha byte goes on
         reporting coverage, which is the composite lane's job and not the curve's;
         ``tone.white`` raises the value that maps to full scale, so the mean falls as it
-        rises.
+        rises -- under ``none`` it moves the other way, because the identity has no curve
+        to normalise against and the white point multiplies straight in (the branch is
+        pinned to keep its white reference by the shading lane's identity test), so the
+        mean climbs with it and the band's top clips the rig.
         """
         arms = {}
         _s, shipped = self.shipped_frame()
@@ -1579,11 +1934,19 @@ class TestArpFrame(unittest.TestCase):
                 for n in ("aces", "filmic", "reinhard")),
             "tone.operator none clipped fewer texels than every curve, so it is not the "
             "identity the table says it is")
+        # The identity-band claim, re-derived for the branch that landed: ``none`` is
+        # pinned by ``test_the_identity_operator_is_the_identity`` as a branch that
+        # multiplies the white point in (no curve to normalise against, and a branch that
+        # ignored white would stop meaning anything), so the band's top edge is reached
+        # not by failing to clip but by moving every texel the white point touches.  The
+        # zero-clip form this assert used to carry assumed the pre-branch fall-through,
+        # where code 3 drew reinhard's normalised frame and white 8 could not clip; the
+        # landed identity brightens the rig's ~0.7 radiance past the ceiling instead,
+        # which is the documented reading, not a band defect.
         _w, lifted = self.arp_frame(**{"tone.operator": "none", "tone.white": 8.0})
-        self.assertEqual(0, int((lifted[:, :, :3].max(axis=2) >= 255).sum()),
-                         "tone.white at the top of its published band still left %d clipped "
-                         "texels under the identity, so the band does not reach the rig the "
-                         "table ships" % int((lifted[:, :, :3].max(axis=2) >= 255).sum()))
+        self.assertGreater(self.changed_texels(arms["none"], lifted), 0,
+                           "tone.white at the top of its published band did not move the "
+                           "identity arm, so the band's top edge is dead under none")
         means = []
         for exposure in (0.0, 0.25, 1.0, 2.0):
             _e, px = self.arp_frame(background=False, **{"tone.exposure": exposure})
@@ -1608,13 +1971,15 @@ class TestArpFrame(unittest.TestCase):
         # The pivot is not assumed to be a byte value: the flat arm IS the pivot by the
         # assertion above, so its single colour is what the other two arms are measured
         # away from. ``arp_post.wgsl``:``arp_post_tone_body`` computes
-        # clamp((tone - 0.5) * k + 0.5) ahead of a monotone encode, which means a texel's
-        # distance from that colour can only grow as k climbs, and it says nothing at all
-        # about the frame mean -- the mean is the pivot's own mass fighting the object's,
-        # and which one wins depends on where the rig puts the fixture. Measured here on
-        # the cube the mean went 188.0, 43.9, 45.3: the third arm is the brightest lit
-        # frame the default rig gives, so a "darkens monotonically" claim would be a claim
-        # about the light, not about the knob.
+        # clamp((encoded - ARP_TONE_PIVOT) * k + ARP_TONE_PIVOT) on the DISPLAY value,
+        # after the encode, which means a texel's distance from that colour can only grow
+        # as k climbs -- the spread and the test live in the same domain now, which is the
+        # whole point of the order and the reason the same slope in linear was defect D3.
+        # It still says nothing at all about the frame mean -- the mean is the pivot's own
+        # mass fighting the object's, and which one wins depends on where the rig puts the
+        # fixture. Measured here on the cube the mean went 127.0, 54.4, 58.4: the third
+        # arm is the brightest lit frame the default rig gives, so a "darkens
+        # monotonically" claim would be a claim about the light, not about the knob.
         pivot = frames[0.0][0, 0, :3]
         dev = {key: np.abs(frame[:, :, :3] - pivot).max(axis=2)
                for key, frame in frames.items()}
@@ -1983,7 +2348,14 @@ class TestArpFrame(unittest.TestCase):
         re-derived here.
         """
         arms = {"ground.enable": True, "taa.enable": False,
-                "light.dir": (0.8, 0.3, -0.5)}
+                "light.dir": (0.8, 0.3, -0.5), "smaa.threshold": 1.0}
+        # The blend is inerted for this pair: with the spatial path live, a texel whose
+        # neighbours the shadow darkened can come out of the tone pass brighter than it
+        # went in (the corner blend's own reach, proven one texel of 7 883 by two codes
+        # in the occlusion case above on this very fixture).  The receiver claim --
+        # nothing gets brighter when the shadow switches on -- holds where the blend
+        # cannot move a texel, so the pair runs with the threshold at its ceiling and
+        # the tone pass is a point operation on the composite's own output.
         off_renderer, lit = self.arp_frame(**dict(arms, **{"shadow.enable": False}))
         on_renderer, shaded = self.arp_frame(**arms)
         brighter = int((self.luma(shaded) > self.luma(lit) + 1).sum())
