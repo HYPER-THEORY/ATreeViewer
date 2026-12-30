@@ -279,6 +279,10 @@ class StaticCheckTest(unittest.TestCase):
         # them.  Standalone like the window instrument, and nothing in the product or the
         # self test reaches it.
         "tools/arp_cpu_probe.py": "dev6c: prices the ARP per-frame CPU encode on a live window it drives itself",
+        # The ARP panel is a widget tree, so the only way to say a row is clipped is to lay it
+        # out and grab it.  Standalone like the other two instruments: nothing in the product or
+        # the self test reaches it, it only ever reads the panel.
+        "tools/arp_ui_shot.py": "dev7: grabs the advanced render panel at fixed widths to measure row overflow",
     }
     QT_FREE_LAYERS = ("atreeviewer/cli/", "atreeviewer/core/", "atreeviewer/render/")
     #: A Qt binding may not be reached through the tools directory from anywhere the
