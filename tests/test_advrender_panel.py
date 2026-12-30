@@ -59,7 +59,7 @@ from PySide6.QtWidgets import (  # noqa: E402
 from atreeviewer.cli import controller as controller_module  # noqa: E402
 from atreeviewer.cli._stub_renderer import StubRenderer  # noqa: E402
 from atreeviewer.render.advrender import params  # noqa: E402
-from atreeviewer.ui import advanced_render  # noqa: E402
+from atreeviewer.ui import advanced_render, arp_strings  # noqa: E402
 from atreeviewer.ui.advanced_render import (  # noqa: E402
     ACCUMULATION_KEY, ARP_EVENT, DOOR_LISTEN, DOOR_RESET, DOOR_SET, DOOR_STATE, DOOR_UNLISTEN,
     GATE_NOTE_LIMIT, INERT_NOTES,
@@ -84,6 +84,17 @@ def _app() -> QApplication:
     if app is None:
         app = QApplication([])
     return app
+
+
+def _base_tip(name):
+    """The tooltip one row's control is built with: the table's hint, inside the ceiling.
+
+    ``params.ArpParam.hint`` is the field authored for the screen and ``description`` is the model's
+    measurement record, which 10.113 says no widget prints.  The panel folds the hint through
+    :func:`arp_strings.tip`, so the expectation is written the same way and a hint that ships longer
+    tomorrow fails here instead of on the screen.
+    """
+    return arp_strings.tip(params.hint(name))
 
 
 def _fresh_settings() -> QSettings:
@@ -519,12 +530,84 @@ class TestRowsComeFromTheTable(_PanelCase):
                 self.assertEqual(1, len(combos), name)
                 spec = params.spec(name)
                 self.assertEqual(len(spec.choices), combos[0].count(), name)
-                self.assertEqual(params.format_value(name, spec.choices[0]),
-                                 combos[0].itemText(0), name)
+                # Two lanes, kept apart by 10.113's fifth clause.  ``itemText`` is what the row
+                # shows and goes through the display door (a mode token capitalised, a count's
+                # digits untouched); ``itemData`` is the value and stays the table's own token,
+                # because that string is simultaneously the ``arp`` grammar, the ``abi`` encoding
+                # and the spelling a stored session carries.
+                shown = (arp_strings.display_token(str(spec.choices[0]))
+                         if kind == params.MODE
+                         else arp_strings.display_value(name, spec.choices[0]))
+                self.assertEqual(shown, combos[0].itemText(0), name)
+                self.assertEqual(str(spec.choices[0]), str(combos[0].itemData(0)), name)
             else:
                 self.assertEqual(3, len(spins), name)
             self.assertEqual(1, len(_reset_marks(row)),
                              "{0} has no way back to its default".format(name))
+        self.assertQuietQt()
+
+    def test_a_token_row_shows_an_abbreviation_and_stores_the_token(self):
+        """10.113's fifth clause, on the two rows it was written for.
+
+        ``shadow.mode`` and ``tone.operator`` are the MODE rows the shipped table has, and their
+        choices are abbreviations the panel already prints in caps one heading above them.  The
+        complaint was a cell reading ``pcf`` while the same panel's headings read ``GTAO``, ``DFAO``
+        and ``TAA`` -- so this asserts the caps on the display half and, in the same breath, that
+        the value half did not move: the token is the ``arp`` grammar, ``abi.SHADOW_MODE_CODE``'s
+        ordering, and the spelling a stored session carries.
+
+        Selecting a cell is the load-bearing step.  A combo that displayed ``PCF`` and stored
+        ``PCF`` would pass every assertion above and break the CLI, so the case picks a row and
+        reads the panel's own answer back.
+        """
+        tab = self.open_panel_on()
+        cells = {"shadow.mode": ["PCF", "PCSS", "VSM"],
+                 "tone.operator": ["ACES", "Filmic", "None", "Reinhard"]}
+        for name, shown in cells.items():
+            combo = tab.row_widget(name).findChild(QComboBox)
+            self.assertIsNotNone(combo, name)
+            self.assertEqual(shown, [combo.itemText(i) for i in range(combo.count())], name)
+            stored = [str(params.spec(name).choices[i]) for i in range(combo.count())]
+            self.assertEqual(stored, [str(combo.itemData(i)) for i in range(combo.count())],
+                             "{0} item data moved off the token".format(name))
+            self.assertEqual([str(c) for c in params.spec(name).choices],
+                             [t.lower() for t in shown], name)
+        # The value lane is untouched by any of it: what the panel displays is still the table's
+        # own spelling, which is what README's choice cells and the ``arp`` verb both answer with.
+        self.assertEqual("pcf", tab.value_of("shadow.mode"))
+        self.assertEqual("pcf", tab.displayed()["shadow.mode"])
+        self.assertEqual("aces", tab.value_of("tone.operator"))
+        # And selecting the cell that reads ``PCSS`` is the load-bearing step: the write carries the
+        # row's ``itemData``, so a display lane that leaked into the value lane would arrive at the
+        # session as ``PCSS`` and come back as ``PCSS``.  ``apply`` is not called a second time
+        # here -- the row already moved, and an identical command is refused as a no-op by design.
+        combo = tab.row_widget("shadow.mode").findChild(QComboBox)
+        combo.setCurrentIndex(1)
+        self.assertEqual("pcss", tab.value_of("shadow.mode"))
+        self.assertEqual("pcss", tab.displayed()["shadow.mode"])
+        self.assertEqual("pcss", tab.values()["shadow.mode"])
+        self.assertEqual(1, combo.currentIndex())
+        self.assertEqual("PCSS", combo.itemText(combo.currentIndex()))
+        self.assertQuietQt()
+
+    def test_the_table_hands_out_nothing_the_display_could_not_pass_through(self):
+        """The ceiling is on what the panel prints, not on what the table wrote.
+
+        ``params`` owns its own measure -- ``HINT_LIMIT`` -- and every shipped hint already sits
+        inside ``arp_strings.TIP_LIMIT``, which is why routing a row's tooltip through
+        :func:`arp_strings.tip` costs no words today.  Pinned here because the day a hint grows
+        past the ceiling the panel cuts it at a word boundary rather than printing what it was
+        given, and that has to be a decision the ceiling makes rather than an accident of one row.
+        """
+        self.assertEqual(80, arp_strings.TIP_LIMIT, "10.113 fixes the number")
+        self.assertEqual(params.HINT_LIMIT, arp_strings.TIP_LIMIT,
+                         "the table and the panel agree on the ceiling for different reasons")
+        for name in params.names():
+            hint = params.hint(name)
+            self.assertTrue(hint, "{0} ships no UI string".format(name))
+            self.assertEqual(hint, arp_strings.tip(hint),
+                             "{0}'s hint is cut by the ceiling: {1}".format(name, hint))
+            self.assertLessEqual(len(arp_strings.tip(hint)), arp_strings.TIP_LIMIT, name)
         self.assertQuietQt()
 
     def test_the_defaults_on_screen_are_the_tables_defaults(self):
@@ -744,22 +827,35 @@ class TestInertRowsSayWhy(_PanelCase):
         self.assertQuietQt()
 
     def test_the_sentence_reaches_the_tooltip_the_reader_and_the_property(self):
-        """A panel is read four ways, so the reason is written in all four at once."""
+        """A panel is read four ways, so the reason is written in all four at once.
+
+        The tooltip lane carries the reason ahead of the row's own words and nothing else: 10.113's
+        ceiling is on the whole line, and its drop order keeps the reason -- which is the answer to
+        "why did dragging this do nothing" -- and spends the blurb first.  So the tooltip opens with
+        the reason *as far as 80 characters allow*, and the sentence in full goes to the two lanes a
+        ceiling never reached: the accessible description a screen reader speaks and the ``arpInert``
+        property ``tools/`` reads.  ``ground.size`` and friends are all gated twice over at the
+        shipped state, which is exactly the case where a reason alone passes the ceiling.
+        """
         tab = self.open_panel_on()
         for name in ("ground.size", "shadow.vsm_blur", "gtao.radius", "taa.jitter",
                      "smaa.threshold"):
             reason = tab.inert_reason(name)
             self.assertTrue(reason, name)
+            head = arp_strings.tip(reason)
             for widget in self._controls(tab, name):
-                self.assertTrue(widget.toolTip().startswith(reason),
+                self.assertTrue(widget.toolTip().startswith(head),
                                 "{0} tooltip does not open with the reason: {1}".format(
                                     name, widget.toolTip()[:80]))
                 self.assertFalse(widget.toolTip().endswith(" -- "),
                                  "{0} tooltip keeps a dangling separator".format(name))
+                self.assertLessEqual(len(widget.toolTip()), arp_strings.TIP_LIMIT,
+                                     "{0} tooltip passes the ceiling: {1}".format(
+                                         name, widget.toolTip()))
                 self.assertEqual(reason, widget.accessibleDescription(), name)
             # The name column always has a sentence of its own, so both halves are in order, and
-            # the second half is the folded one the row was built with, not a re-derivation.
-            self.assertEqual(reason + " -- " + _single_line(params.description(name)),
+            # the second half is the bounded hint the row was built with, not a re-derivation.
+            self.assertEqual(arp_strings.compose_tip(reason, _base_tip(name)),
                              self._row_text(tab, name).toolTip(), name)
             self.assertEqual(reason, tab.row_widget(name).property("arpInert"), name)
             self.assertEqual(tab.gate_of(name), tab.row_widget(name).property("arpGate"), name)
@@ -786,8 +882,8 @@ class TestInertRowsSayWhy(_PanelCase):
         self.assertEqual("", label.accessibleDescription())
         for control in self._controls(tab, "gtao.radius"):
             self.assertNotIn("no effect while", control.toolTip(), control.objectName())
-        self.assertEqual(_single_line(params.description("gtao.radius")), label.toolTip())
-        self.assertIn(_single_line(params.description("gtao.radius")), slider.toolTip())
+        self.assertEqual(_base_tip("gtao.radius"), label.toolTip())
+        self.assertIn(_base_tip("gtao.radius"), slider.toolTip())
         self.assertEqual("", spin.toolTip(), "the mark left text where the row had no base tip")
         # ground.size was gated twice over, so it keeps a mark and only changes the sentence.
         still = tab.inert_reason("ground.size")
@@ -1033,20 +1129,32 @@ class TestQuietRowsSayWhy(_PanelCase):
         self.assertQuietQt()
 
     def test_the_sentence_reaches_every_way_a_row_is_read(self):
-        """Colour, tooltip, reader, property: a mark a person has to hover for is not an answer."""
+        """Colour, tooltip, reader, property: a mark a person has to hover for is not an answer.
+
+        The installed stand-in's sentence is 151 characters, which is the point of doing it that
+        way: it is longer than the ceiling on its own, so the tooltip can only carry the reason cut
+        to 80 and the row's own hint has no room left (10.113 spends the blurb before it touches the
+        reason).  The hint is not gone -- :meth:`test_turning_the_competing_lane_off_lifts_the_mark`
+        reads it back the moment the mark lifts -- and the sentence in full is still what the
+        reader speaks and what ``arpQuiet`` carries.
+        """
         _install_swallow(self)
         tab = self.open_panel_on(enable=True)
         reason = tab.quiet_reason("dfao.resolution")
         self.assertTrue(reason, "the installed entry bought no sentence at all")
+        head = arp_strings.tip(reason)
+        self.assertLess(len(head), len(reason), "this stand-in needs to be over the ceiling")
         for control in self._controls(tab, "dfao.resolution"):
-            self.assertTrue(control.toolTip().startswith(reason),
+            self.assertTrue(control.toolTip().startswith(head),
                             "{0} says {1}".format(control.metaObject().className(),
                                                   control.toolTip()[:60]))
+            self.assertLessEqual(len(control.toolTip()), arp_strings.TIP_LIMIT)
             self.assertEqual(reason, control.accessibleDescription())
         label = self._row_text(tab, "dfao.resolution")
-        self.assertTrue(label.toolTip().startswith(reason + " -- "), label.toolTip())
-        self.assertIn(_single_line(params.description("dfao.resolution")), label.toolTip(),
-                      "the mark is added to the row's own words, not swapped for them")
+        self.assertEqual(arp_strings.compose_tip(reason, _base_tip("dfao.resolution")),
+                         label.toolTip(), "the mark replaced the row's words instead of leading them")
+        self.assertEqual(head, label.toolTip(),
+                         "no whole word of the hint fits what the reason left")
         self.assertQuietQt()
 
     def test_a_quiet_row_keeps_its_colour_and_every_editor(self):
@@ -1101,7 +1209,7 @@ class TestQuietRowsSayWhy(_PanelCase):
         self.assertEqual("", tab.quiet_reason("dfao.resolution"))
         self.assertEqual("", tab.witness_of("dfao.resolution"))
         self.assertEqual("", tab.row_widget("dfao.resolution").property("arpQuiet"))
-        self.assertEqual(_single_line(params.description("dfao.resolution")),
+        self.assertEqual(_base_tip("dfao.resolution"),
                          self._row_text(tab, "dfao.resolution").toolTip())
         for control in self._controls(tab, "dfao.resolution"):
             self.assertNotIn("no pixel yet", control.toolTip(), control.objectName())
@@ -1145,7 +1253,7 @@ class TestQuietRowsSayWhy(_PanelCase):
         self.assertTrue(tab.apply("tone.contrast", 1.0))
         self.assertFalse(tab.is_quiet("tone.contrast"))
         self.assertEqual("", tab.quiet_reason("tone.contrast"))
-        self.assertEqual(_single_line(params.description("tone.contrast")),
+        self.assertEqual(_base_tip("tone.contrast"),
                          self._row_text(tab, "tone.contrast").toolTip())
         self.assertQuietQt()
 

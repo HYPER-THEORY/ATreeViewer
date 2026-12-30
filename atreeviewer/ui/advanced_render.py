@@ -132,6 +132,37 @@ What is inert under ARP, and said out loud
     a wrong per row claim is the misrepresentation this lane exists to remove.
 
 
+What the panel prints, and how far (CONTRACT.md 10.113, owner dev6's module, dev4's wiring)
+    Every string that reaches ``setToolTip`` leaves through :mod:`.arp_strings`, and the ceiling is
+    that module's ``TIP_LIMIT`` rather than a number this file keeps a copy of.  Three doors:
+    :func:`_row_tip` for a row's own sentence, :func:`_marked_tip` for a verdict plus that sentence,
+    and :func:`arp_strings.tip` / :func:`arp_strings.compose_tip` for the two lines the panel writes
+    for itself (a reset mark's target, an axis field's name).  Nothing else sets a tooltip.
+
+    A row's sentence is ``params.ArpParam.hint``, not ``params.ArpParam.description``.  The table
+    already splits the two and says why at ``params.py:112``: the hint is the UI string, bounded by
+    ``HINT_LIMIT`` because it is read while the pointer stays put, and "the measurement rationale
+    lives in ``description``, which no widget prints".  Copying the description was the defect --
+    47 of the 50 shipped descriptions are past 80 characters, ``vis.cells`` by 2817, and the panel
+    printed them through a 200-character hard cut that could land mid-word.  Measured on a built
+    panel before this paragraph existed: 189 tooltips, 116 of them over the ceiling, the longest 302
+    characters.  Every hint the table ships is already inside the ceiling, so the fold is a guard
+    rather than a rewording, and the row says what it does instead of how it was measured.
+
+    The verdict lane is where the ceiling actually bites.  ``params.gate_reason`` can reach 96
+    characters and a quiet sentence 151, and ``compose_tip`` bounds the *whole* line, keeping the
+    verdict and spending the hint first -- so a twice-gated row shows the reason and loses the hint,
+    and the hint returns the moment the mark lifts.  What the cut does not lose: the full sentence is
+    still the accessible description a screen reader speaks and still ``arpInert``/``arpQuiet`` for
+    ``tools/`` and a test, which were never under a character limit.
+
+    Abbreviations are display-only.  ``shadow.mode`` reads ``PCF``, ``PCSS``, ``VSM`` and
+    ``tone.operator`` reads ``ACES``, ``Filmic``, ``None``, ``Reinhard``, because the same panel
+    already prints ``GTAO`` and ``DFAO`` in its headings; ``itemData``, :meth:`values`,
+    :meth:`displayed` and the ``arp`` verb all keep answering the lowercase token, which is the
+    ``abi`` encoding and the stored spelling.  See :func:`arp_strings.display_token`.
+
+
 Material for README.md (the ARP half of README is dev7's, and these facts are published under
 its "ARP" heading; the list stays here because it is what the panel itself promises)
     * Tabs menu: a fourth item, "New Advanced Render", which opens the panel; the panel is
@@ -159,7 +190,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QSlider, QToolButton, QVBoxLayout, QWidget,
 )
 
-from . import icons, theme
+from . import arp_strings, icons, theme
 from .dock_manager import ascii_slug
 
 #: The tab kind registered by :data:`atreeviewer.ui.main_window.TAB_KINDS`.
@@ -561,16 +592,43 @@ def _single_line(value: Any, limit: int = 200) -> str:
     return text
 
 
+def _row_tip(spec: Any) -> str:
+    """The bounded sentence one row prints, taken from the table's own UI string.
+
+    ``params.ArpParam.hint`` is the field authored for the screen: ``params.py:112`` states it
+    in those words -- a tooltip is read while the pointer stays put, and "the measurement
+    rationale lives in ``description``, which no widget prints".  Reading ``description`` here
+    was the defect: 47 of the 50 shipped descriptions are longer than the ceiling, ``vis.cells``
+    by 2817 characters, so the row printed the model's record and the ceiling had to be
+    negotiated afterwards.  Every hint that ships is already inside
+    :data:`arp_strings.TIP_LIMIT`, so :func:`arp_strings.tip` is a no-op on today's table and the
+    guard a row added tomorrow needs.
+
+    ``label`` is the fallback rather than ``description``, on the same principle: a parameter
+    that ships without a hint still has a name, and a name is not a paragraph.  Folding a
+    missing hint through :func:`arp_strings.tip` keeps this one door for the ceiling, which is
+    what 10.113 asks -- the number has exactly one home, and a panel that measures its own cuts
+    is the second copy the ruling refuses.
+    """
+    return arp_strings.tip(getattr(spec, "hint", "") or getattr(spec, "label", ""))
+
+
 def _marked_tip(reason: str, base: str) -> str:
     """One tooltip: the gate sentence first, then the words the control was built with.
 
     The separator belongs there only when there is something to separate.  A float row ships its
     sentence on the slider and its spin box carries none, so an inert spin box has to read as the
     reason alone rather than as a reason with a dangling "--" after it.
+
+    That is :func:`arp_strings.compose_tip`'s behaviour with the ceiling bolted on, so this is
+    the delegation rather than a second implementation: the ceiling holds on the *whole* line,
+    not on each half, and the drop order is the ruling's -- the reason keeps every character it
+    can because it answers "why did dragging this do nothing", the blurb shrinks first and goes
+    entirely before the reason loses a word.  Idempotence comes from the same place, and the
+    panel needs it: :meth:`_mark_row` runs again on every write, and a tooltip that lost a word
+    to each recompute would erode away during a slider drag.
     """
-    if not reason:
-        return base
-    return reason + " -- " + base if base else reason
+    return arp_strings.compose_tip(reason, base)
 
 
 def _decimals(step: float, fallback: int = 3) -> int:
@@ -840,7 +898,7 @@ class AdvancedRenderTab(QWidget):
         layout.setSpacing(theme.SPACING // 2)
         row.host = host
 
-        tip = _single_line(spec.description)
+        tip = _row_tip(spec)
         name_label = _GateNameLabel(self, spec.name, spec.label, host)
         name_label.setFixedWidth(ROW_LABEL_W)
         name_label.setToolTip(tip or spec.name)
@@ -878,7 +936,10 @@ class AdvancedRenderTab(QWidget):
             combo = icons.make_combo(host)
             combo.setObjectName("arpCount_" + ascii_slug(spec.name))
             for choice in spec.choices:
-                combo.addItem(module.format_value(spec.name, choice), int(choice))
+                # Display text first, item data second: the text is what the row shows and the
+                # data is what the panel reads back, so the caps lane can only ever touch the
+                # screen (10.113's fifth clause).
+                combo.addItem(arp_strings.display_value(spec.name, choice), int(choice))
             combo.setToolTip(tip or spec.label)
             combo.setAccessibleName(spec.label)
             combo.currentIndexChanged.connect(
@@ -889,7 +950,14 @@ class AdvancedRenderTab(QWidget):
             combo = icons.make_combo(host)
             combo.setObjectName("arpMode_" + ascii_slug(spec.name))
             for choice in spec.choices:
-                combo.addItem(str(choice), str(choice))
+                # The first argument is the cell a person reads, the second is ``itemData`` and
+                # therefore the value: ``pcf`` is simultaneously the ``arp`` grammar, the
+                # ``abi.SHADOW_MODE_CODE`` ordering and the spelling a stored session carries, so
+                # the caps are display-only and the data stays byte-identical (10.113's fifth
+                # clause).  An unknown token is handed back as it arrived by design -- a table
+                # that renames what it does not know would eat tomorrow's filter before the table
+                # has said anything about it.
+                combo.addItem(arp_strings.display_token(str(choice)), str(choice))
             combo.setToolTip(tip or spec.label)
             combo.setAccessibleName(spec.label)
             combo.currentIndexChanged.connect(
@@ -908,8 +976,10 @@ class AdvancedRenderTab(QWidget):
             for axis in ("X", "Y", "Z"):
                 spin = self._make_double_spin(low, high, places, host)
                 spin.setPrefix(axis + " ")
-                spin.setToolTip("{0} of {1}{2}".format(
-                    axis, spec.label.lower(), ", " + tip if tip else ""))
+                # The axis names the field and the hint says what the vector does; the ceiling
+                # is on the pair, and the axis half is the one a reader cannot guess.
+                spin.setToolTip(arp_strings.compose_tip(
+                    "{0} of {1}".format(axis, spec.label.lower()), tip))
                 spin.valueChanged.connect(
                     lambda _value=0.0, n=spec.name: self._on_changed(n))
                 axes.append(spin)
@@ -927,11 +997,14 @@ class AdvancedRenderTab(QWidget):
                 row.swatch = swatch
                 layout.insertWidget(1, swatch)
         # Every control that can carry a gate sentence keeps the sentence the table wrote for
-        # it, collected once here while the base tooltips are the only ones they have.
+        # it, collected once here while the base tooltips are the only ones they have.  Read back
+        # off the widget rather than re-derived from the spec: what is stored is exactly the
+        # string the ceiling allowed, so :meth:`_mark_row` hands it to :func:`_marked_tip` a
+        # second time on every recompute and gets the same answer it took the first.
         for widget in row.editors():
-            row.tips.append((widget, _single_line(widget.toolTip())))
+            row.tips.append((widget, widget.toolTip()))
         if row.swatch is not None:
-            row.tips.append((row.swatch, _single_line(row.swatch.toolTip())))
+            row.tips.append((row.swatch, row.swatch.toolTip()))
         row.reset = self._make_reset(spec, host)
         layout.addWidget(row.reset, 0)
         self.host.layout().addWidget(host)
@@ -970,8 +1043,13 @@ class AdvancedRenderTab(QWidget):
         button.setFocusPolicy(Qt.NoFocus)
         button.setFixedSize(MARK_PX + 8, theme.CONTROL_H)
         button.setAccessibleName("Reset {0}".format(spec.label))
-        button.setToolTip("{0} back to {1}, the value the parameter table declares".format(
-            spec.label, module.format_value(spec.name, spec.default)))
+        # The longest one today is ``light.ambient`` at 78, so the fold is a no-op on the shipped
+        # table; it is here because this sentence grows with a label and with a formatted value,
+        # and 10.113 wants the ceiling on every lane that writes a tooltip rather than on the two
+        # that happen to have overflowed.
+        button.setToolTip(arp_strings.tip(
+            "{0} back to {1}, the value the parameter table declares".format(
+                spec.label, module.format_value(spec.name, spec.default))))
         button.clicked.connect(lambda _checked=False, n=spec.name: self._on_reset(n))
         return button
 
