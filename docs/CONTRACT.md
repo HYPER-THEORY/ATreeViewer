@@ -9429,11 +9429,21 @@ Windows 上带边框与标题栏，于是截图是 368x805 而不是请求的 36
 实测：带 `QT_QPA_PLATFORM=windows` 跑 `--suite test_ui_docks --suite test_advrender_panel
 --suite test_static_checks`，runner 报 `qt platform offscreen`，**405 pass, 0 fail**，主屏零窗口。
 
-唯一合法的例外是 `tools/window_frame_time.py`：它测的是真实呈现帧时，`claim_environment()` 会
-主动把 `QT_QPA_PLATFORM` 与 `QT_QPA_PLATFORM_OFFSCREEN` 从环境里**删掉**（`tests/
-test_advrender_viewport_pump.py` 的 `test_a_window_run_still_claims_the_environment_it_needs`
-就是钉这一条的）。它必然在主屏开一扇真窗口，所以它属于性能测试阶段，不属于本轮修复——本轮任何
-agent 跑它都算违规。
+**三个例外，逐个点名。** 有三支工具的量测对象就是"真窗口"，它们必然在屏上开一扇，本节不拦：
+`tools/window_frame_time.py`（真实呈现帧时，`claim_environment()` 主动把 `QT_QPA_PLATFORM` 与
+`QT_QPA_PLATFORM_OFFSCREEN` 从环境里删掉，`tests/test_advrender_viewport_pump.py` 的
+`test_a_window_run_still_claims_the_environment_it_needs` 钉的就是这一条）、
+`tools/arp_cpu_probe.py`（它自己驱动一扇活的窗口给 ARP 每帧 CPU 编码定价）、以及
+`tools/visual_acceptance.py`（被 10.7 那道验收律圈在外面，且
+`test_the_selftest_does_not_launch_the_visual_acceptance_tool` 把它挡在 tier 之外）。点名之外不再
+有豁免：任何新写的、要真窗口的工具，必须先进这张表再进代码。表里这三支都属于性能/验收阶段，
+本轮修复里任何 agent 跑它们都算违规。
+
+顺带修一处本节自己审计出来的东西：`tools/arp_cpu_probe.py` 原先写的是
+`os.environ.pop("QT_QPA_PLATFORM_OFFSCreen".replace("een", "EEN"), None)`，那个表达式算出来是
+`QT_QPA_PLATFORM_OFFSCrEEN`——一个从来不存在的变量，于是它以为自己在清 `QT_QPA_PLATFORM_OFFSCREEN`，
+其实一次都没清掉。绕一层字符串拼写只为让 grep 审计看不见一个字面量，而它这次藏住的正是自己的错。
+现在按 `window_frame_time.py` 的样子 plainly 写死两个字面量。
 
 **没有覆盖到什么。** 本节管的是量测用的临时 top-level，不管产品窗口开在哪——那是用户的屏。
 `mapped` 只断言"没映射"，不断言"没创建"：原生窗口照样存在，所以任何依赖真实屏幕合成的行为
