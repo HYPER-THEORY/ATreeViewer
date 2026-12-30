@@ -825,7 +825,25 @@ class HudComboBox(icons.ThemedComboBox):
     ``tests/test_ui_docks.py`` fails the live tree if a plain ``QComboBox`` survives in it, and a
     combo that paints no arrow shows no affordance at all.  Only the closed row is painted here;
     the popup view still comes from the sheet.
+
+    The wheel rule is restated here rather than left to the base class, for the reason 10.53
+    gives for the card's two dropdowns: the card floats over the viewport, so the notch a person
+    makes with the pointer on a row is the viewport's own zoom, and a combo that kept it would
+    swap the visualization channel or the voxel granularity instead of pulling the camera in.
+    ``icons.ThemedComboBox`` hands the notch on today, but that file is shared by every widget in
+    the app and one edit made for somebody else's reason would take the rule away from this card
+    silently; three rows that rewrite the frame are not worth that dependency.  The focus policy
+    is restated with it because it is the same defect's other half -- ``Qt.WheelFocus`` is
+    ``Qt.StrongFocus`` plus Qt's instruction to move the cursor into the box on a hover, and
+    ``dock_manager`` reads that cursor to decide which panel ``Ctrl+W`` closes.
     """
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        icons.ThemedComboBox.__init__(self, parent)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        event.ignore()
 
     def paintEvent(self, event):  # noqa: N802 - Qt naming
         _paint_hud_row(self)

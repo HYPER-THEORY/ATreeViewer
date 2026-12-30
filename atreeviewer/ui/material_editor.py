@@ -433,6 +433,33 @@ class _SpinBox(QDoubleSpinBox):
         event.ignore()
 
 
+class _ComboBox(icons.ThemedComboBox):
+    """This panel's dropdown: the themed arrow, and a wheel that is not this widget's to keep.
+
+    ``icons.ThemedComboBox`` already hands the notch on, and every combo in the app is built
+    through it (CONTRACT.md 10.53 records why the rule was put there rather than in a panel).
+    That is still true here -- this class subclasses it, so the arrow, the popup and the sheet
+    all come from the same place -- but the panel now *states* the rule for its own two rows
+    instead of trusting an inherited method.  The reason is the cost of the inheritance: the
+    Shading Model row is the one control in this panel whose value is not a value but a rebuild
+    (a notch over it swapped the model and regenerated every parameter row under it), and a
+    shared widget file is edited for the whole app.  Saying ``ignore()`` here means the panel's
+    own guard cannot be dropped by a change made for somebody else's reason, and the static
+    gate in ``tests/test_ui_docks.py`` has a name in this file to point at.
+
+    The focus policy is restated for the same reason and with the same argument as
+    :class:`_SpinBox`: ``Qt.WheelFocus`` is ``Qt.StrongFocus`` plus the bit that moves the
+    cursor on a hover, and ``dock_manager`` reads that cursor to pick what ``Ctrl+W`` closes.
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        icons.ThemedComboBox.__init__(self, parent)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        event.ignore()
+
+
 class _DropRow(QWidget):
     """One property row that takes the file dropped on it.
 
@@ -597,8 +624,10 @@ class MaterialEditorTab(QWidget):
         self.material_label = QLabel("Material", header_host)
         self.material_label.setFixedWidth(ROW_LABEL_W)
         header_row.addWidget(self.material_label)
-        # icons.make_combo: the arrow is drawn by the widget, not by QSS (CONTRACT.md 10.32).
-        self.material_combo = icons.make_combo(header_host)
+        # _ComboBox is an icons.ThemedComboBox, so the arrow stays drawn by the widget and not
+        # by QSS (CONTRACT.md 10.32), and it hands the wheel on for this panel's own reason
+        # (10.53).
+        self.material_combo = _ComboBox(header_host)
         self.material_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         self.material_combo.setToolTip(
             "Which material row every row below is reading and writing")
@@ -674,7 +703,7 @@ class MaterialEditorTab(QWidget):
         root.addWidget(self.props_rule)
         root.addWidget(self.props_scroll, 1)
 
-        self.model_combo = icons.make_combo(self.props_host)
+        self.model_combo = _ComboBox(self.props_host)
         self.model_combo.setToolTip(TIP_MODEL)
         self.model_combo.currentIndexChanged.connect(self._on_model_selected)
         self._model_row, model_layout = self._new_row("Shading Model", TIP_MODEL)
