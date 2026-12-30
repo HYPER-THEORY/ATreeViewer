@@ -145,7 +145,8 @@ PRIMITIVE_INDEX_ENABLE = "enable primitive_index;\n"
 VERTEX_RECORD_BYTES = 128
 
 #: The vertex state of the indexed pipelines: the merged vertex buffer, stride 128, one
-#: float32x4 attribute at offset 0 (slot 0 of the record). ``arp_vertices`` is the same
+#: float32x4 attribute at offset 0 (slot 0 of the record) and one float32x2 at offset 64
+#: (slot 4, the map uv the alpha-margin rule samples). ``arp_vertices`` is the same
 #: bytes this pass already reads as storage through ``(vertex_base + index) * 8u``; the
 #: fixed-function fetch and that expression name the same record because
 #: ``ArpDraw.vertex_base`` is the offset the merged stream was staged with, which is also
@@ -153,7 +154,10 @@ VERTEX_RECORD_BYTES = 128
 INDEXED_VERTEX_STATE = {
     "array_stride": VERTEX_RECORD_BYTES,
     "step_mode": wgpu.VertexStepMode.vertex,
-    "attributes": [{"format": "float32x4", "offset": 0, "shader_location": 0}],
+    "attributes": [
+        {"format": "float32x4", "offset": 0, "shader_location": 0},
+        {"format": "float32x2", "offset": 64, "shader_location": 1},
+    ],
 }
 
 #: The id ``arp_ground.wgsl`` writes, and the sentinel the shading pass uses for the
@@ -333,6 +337,9 @@ class _RasterStage:
         self._dead = False
         self._failure = ""
         self._set_key: Optional[Tuple[Any, ...]] = None
+        self._neutral_sampler: Any = None
+        self._neutral_texture: Any = None
+        self._neutral_group_cached: Any = None
 
     # ------------------------------------------------------------------ bookkeeping
     def _track(self, resource: Any) -> Any:
@@ -491,6 +498,110 @@ class _RasterStage:
                 layout=self._empty_layout(), entries=[]))
         return self._empty_group_object
 
+    # The four readers below were ArpShadeStage's alone until the alpha-margin rule
+    # moved the material library into the visibility raster as well (dev8d): a pass
+    # that decides coverage from the map's alpha binds the shipped material group per
+    # record exactly as the shading pass does. They live on the base because both
+    # stages spell them identically and a second copy is how the two rasters drift.
+
+    def _frame_layout(self, ctx: Any) -> Any:
+        """The shipped renderer's group 1 layout, or an entry for entry copy of it.
+
+        SPEC 4 says reuse rather than rebuild so ``shade_fragment`` cannot drift, and
+        ``ctx`` names the real object when the pipeline has it. A copy is still a match:
+        wgpu 0.33 compares a bind group's layout against the pipeline layout entry
+        structurally (measured), and the copy is built from the same three numbers
+        ``renderer.py`` uses.
+        """
+        layout = getattr(ctx, "frame_layout", None)
+        if layout is not None:
+            return layout
+        return self._device.create_bind_group_layout(
+            label="arp-%s-g1" % self.LABEL,
+            entries=[_buffer_entry(0, _ALL, FRAME_UNIFORM_SIZE)])
+
+    def _material_layout(self, ctx: Any) -> Any:
+        """``MaterialLibrary.bind_group_layout``, or a copy of it.
+
+        The mask is FRAGMENT | COMPUTE rather than the FRAGMENT this pass alone needs
+        because the groups being bound were built against the shipped layout, and the
+        structural match includes the mask.
+        """
+        layout = getattr(ctx, "material_layout", None)
+        if layout is not None:
+            return layout
+        stages = _FS | _CS
+        return self._device.create_bind_group_layout(
+            label="arp-%s-g2" % self.LABEL,
+            entries=[
+                _sampler_entry(0, stages),
+                _texture_entry(1, stages, wgpu.TextureSampleType.float),
+                _texture_entry(2, stages, wgpu.TextureSampleType.float),
+                _buffer_entry(3, stages, MATERIAL_SIZE,
+                              wgpu.BufferBindingType.read_only_storage),
+            ],
+        )
+
+    def _shadow_sampler(self) -> Any:
+        """A clamp-to-edge filtering sampler for the shadow map.
+
+        Not the material library's: that one repeats, which is right for a UV that walks
+        off the end of a texture map and wrong for a shadow map whose edge is the edge of
+        the light's frustum. Permanent because nothing in the scene changes it.
+        """
+        if self._neutral_sampler is None:
+            self._neutral_sampler = self._track(self._device.create_sampler(
+                label="arp-%s-shadow-sampler" % self.LABEL,
+                address_mode_u="clamp-to-edge",
+                address_mode_v="clamp-to-edge",
+                address_mode_w="clamp-to-edge",
+                mag_filter="linear",
+                min_filter="linear",
+                mipmap_filter="nearest",
+            ))
+        return self._neutral_sampler
+
+    def _neutral_group(self) -> Any:
+        """A group 2 bind group that nothing reads, for the calls that shade no material.
+
+        The ground call needs one: ``arp_shade.wgsl`` declares the material library and
+        never touches it on the plane branch, and wgpu rejects a draw whose declared group
+        is unbound (``renderer.py``'s module docstring, and SPEC 4). The visibility pass
+        binds it for a record that carries no material group, so its zeroed ``Material``
+        row reads model 0 with no base colour map and the alpha-margin rule keeps the
+        fragment: coverage is exactly what it was before the rule existed.
+        """
+        if self._neutral_group_cached is not None:
+            return self._neutral_group_cached
+        device = self._device
+        if self._neutral_texture is None:
+            self._neutral_texture = self._track(device.create_texture(
+                label="arp-%s-neutral-texture" % self.LABEL, size=(1, 1, 1),
+                dimension=wgpu.TextureDimension.d2, format="rgba8unorm", sample_count=1,
+                usage=int(wgpu.TextureUsage.TEXTURE_BINDING) | int(wgpu.TextureUsage.COPY_DST),
+            ))
+            device.queue.write_texture(
+                {"texture": self._neutral_texture, "mip_level": 0,
+                 "origin": {"x": 0, "y": 0, "z": 0}},
+                bytes((255, 255, 255, 255)),
+                {"bytes_per_row": 4, "rows_per_image": 1}, (1, 1, 1))
+        buffer = self._storage("_neutral_buffer",
+                               "arp-%s-neutral-material" % self.LABEL,
+                               bytes(MATERIAL_SIZE))
+        group = device.create_bind_group(
+            label="arp-%s-g2-neutral" % self.LABEL,
+            layout=self._layout_pair[2],
+            entries=[
+                {"binding": 0, "resource": self._shadow_sampler()},
+                {"binding": 1, "resource": self._neutral_texture.create_view()},
+                {"binding": 2, "resource": self._neutral_texture.create_view()},
+                {"binding": 3, "resource": {"buffer": buffer, "offset": 0,
+                                            "size": MATERIAL_SIZE}},
+            ],
+        )
+        self._neutral_group_cached = self._track_set(group)
+        return self._neutral_group_cached
+
     def _module(self) -> Any:
         if self._shader_module is None:
             self._shader_module = _loader().module_for(self._device, self.SHADER, self.INCLUDES)
@@ -591,12 +702,15 @@ class ArpVisibilityStage(_RasterStage):
     #: The indexed entry points live in a file of their own so that the shipped module
     #: keeps compiling on a device that has not asked for ``primitive-index``: a module
     #: that mentions the builtin -- or its enable directive -- is refused at PARSE time,
-    #: whatever entry point is asked for. Its chain is arp_abi.wgsl alone: SPEC 14 treats a
-    #: file that declares bindings as an entry file and refuses to include it, so
+    #: whatever entry point is asked for. Its chain is arp_abi.wgsl + common.wgsl: SPEC 14
+    #: treats a file that declares bindings as an entry file and refuses to include it, so
     #: ``arp_mesh.wgsl`` cannot be one, and the three shared lines are a verbatim copy that
-    #: the visibility tests pin equal.
+    #: the visibility tests pin equal. ``common.wgsl`` declares no bindings of its own, so
+    #: it may be included, and it carries the ``Material`` struct and the ``mat_*`` helpers
+    #: the alpha-margin rule reads -- the same words ``shade_fragment`` reads, which is the
+    #: point: the visibility raster must apply the shipped clip rule, not its own dialect.
     INDEXED_SHADER = "arp_mesh_indexed"
-    INDEXED_INCLUDES: Tuple[str, ...] = ()
+    INDEXED_INCLUDES: Tuple[str, ...] = ("common",)
 
     def __init__(self, device: Any, adapter: Any = None) -> None:
         _RasterStage.__init__(self, device, adapter)
@@ -922,8 +1036,19 @@ class ArpVisibilityStage(_RasterStage):
             self._ensure_indexed()
 
     def _build_resources(self, draws: Any, ctx: Any) -> None:
-        """Group 0, group 3 and the scratch array for one draw set."""
-        key = self._set_key_of(draws, ctx)
+        """Groups 0..3 and the scratch array for one draw set.
+
+        Groups 1 and 2 joined when the alpha-margin rule moved the material library into
+        this pass (dev8d): group 1 is the frame's ``FrameUniform`` -- its ``alpha_clip``
+        is the fallback threshold the rule reads -- and group 2 is the per-record
+        ``Material`` row. Both are the shipped renderer's own layouts, so a bind group
+        built for ``arp_shade.wgsl`` binds here unchanged.
+        """
+        key = self._set_key_of(draws, ctx, extra=[
+            id(getattr(ctx, "frame_group", None)),
+            id(getattr(ctx, "frame_layout", None)),
+            id(getattr(ctx, "material_layout", None)),
+        ])
         if key == self._set_key:
             return
         self._drop_set()
@@ -958,13 +1083,14 @@ class ArpVisibilityStage(_RasterStage):
                     for index in (0, 1, 2)
                 ],
             ))
-            self._layout_pair = (layout0, layout3)
-            # Groups 1 and 2 are the shipped renderer's; this pass reads neither, but a
-            # pipeline layout names every group up to the highest one it uses.
+            layout1 = self._track(self._frame_layout(ctx))
+            layout2 = self._track(self._material_layout(ctx))
+            self._layout_pair = (layout0, layout1, layout2, layout3)
+            # Groups 1 and 2 are the shipped renderer's layouts, the very objects the
+            # shade pass builds against, so a material bind group works in either raster.
             self._pipeline_layout = self._track(self._device.create_pipeline_layout(
                 label="arp-visibility-pipeline",
-                bind_group_layouts=[layout0, self._empty_layout(),
-                                    self._empty_layout(), layout3],
+                bind_group_layouts=[layout0, layout1, layout2, layout3],
             ))
             if self._wants_primitive_index():
                 # One difference from ``layout0``: ``fs_indexed`` turns
@@ -984,10 +1110,10 @@ class ArpVisibilityStage(_RasterStage):
                 self._indexed_pipeline_layout = self._track(
                     self._device.create_pipeline_layout(
                         label="arp-visibility-pipeline-indexed",
-                        bind_group_layouts=[self._indexed_layout0, self._empty_layout(),
-                                            self._empty_layout(), layout3],
+                        bind_group_layouts=[self._indexed_layout0, layout1, layout2,
+                                            layout3],
                     ))
-        layout0, layout3 = self._layout_pair
+        layout0, _layout1, _layout2, layout3 = self._layout_pair
         self._g0 = self._track_set(self._device.create_bind_group(
             label="arp-visibility-g0-group",
             layout=layout0,
@@ -1027,6 +1153,12 @@ class ArpVisibilityStage(_RasterStage):
         self._build_resources(self._draw_set(ctx), ctx)
         self._write(self._camera_buffer,
                     _block(getattr(ctx, "camera", None), CAMERA_BYTES, "ArpCamera"))
+        frame_group = getattr(ctx, "frame_group", None)
+        if frame_group is None:
+            raise ArpRasterError(
+                "frame context carries no frame_group, so arp_mesh_indexed.wgsl would read a "
+                "FrameUniform that is not the one the picture was built from (SPEC 4)"
+            )
         draws = self._draw_set(ctx)
         records = self._records(draws)
 
@@ -1050,9 +1182,7 @@ class ArpVisibilityStage(_RasterStage):
         try:
             render_pass.set_viewport(0, 0, float(width), float(height), 0.0, 1.0)
             render_pass.set_scissor_rect(0, 0, width, height)
-            empty = self._empty_group()
-            render_pass.set_bind_group(1, empty)
-            render_pass.set_bind_group(2, empty)
+            render_pass.set_bind_group(1, frame_group)
             render_pass.set_bind_group(3, self._g3)
             # ``set_pipeline`` is a state write and not a draw argument. Every variant this
             # loop can name was built against the ONE ``self._pipeline_layout`` object
@@ -1097,6 +1227,15 @@ class ArpVisibilityStage(_RasterStage):
                     self._counters["pipeline_binds"] = \
                         self._counters.get("pipeline_binds", 0) + 1
                 render_pass.set_bind_group(0, group, [index * SCRATCH_STRIDE])
+                # Group 2 is the record's ``Material`` row, the input the alpha-margin
+                # rule reads. A record without one keeps the neutral group -- zeroed
+                # ``Material``, model 0, no base colour map -- whose rule outcome is
+                # "keep", so coverage is exactly what it was before the rule existed.
+                # The shade pass instead skips such a record, which is right there: a
+                # texel nobody shades must not lose its visibility owner, the id buffer
+                # still has to name a surface for the composite to tell sky from hole.
+                render_pass.set_bind_group(
+                    2, getattr(record, "material_group", None) or self._neutral_group())
                 if indexed:
                     # ``index_base`` is the offset of this range in the merged index list
                     # and ``vertex_base`` the offset of its attribute records in the
@@ -1329,9 +1468,6 @@ class ArpShadeStage(_RasterStage):
         _RasterStage.__init__(self, device, adapter)
         self._drop_set()
         self._pipeline_layout: Any = None
-        self._neutral_sampler: Any = None
-        self._neutral_texture: Any = None
-        self._neutral_group_cached: Any = None
         self._input_key: Optional[Tuple[Any, ...]] = None
         self._g3: Any = None
 
@@ -1458,44 +1594,6 @@ class ArpShadeStage(_RasterStage):
         self._set_key = key
         self._counters["draw_set_switches"] = self._counters.get("draw_set_switches", 0) + 1
 
-    def _frame_layout(self, ctx: Any) -> Any:
-        """The shipped renderer's group 1 layout, or an entry for entry copy of it.
-
-        SPEC 4 says reuse rather than rebuild so ``shade_fragment`` cannot drift, and
-        ``ctx`` names the real object when the pipeline has it. A copy is still a match:
-        wgpu 0.33 compares a bind group's layout against the pipeline layout entry
-        structurally (measured), and the copy is built from the same three numbers
-        ``renderer.py`` uses.
-        """
-        layout = getattr(ctx, "frame_layout", None)
-        if layout is not None:
-            return layout
-        return self._device.create_bind_group_layout(
-            label="arp-shade-g1",
-            entries=[_buffer_entry(0, _ALL, FRAME_UNIFORM_SIZE)])
-
-    def _material_layout(self, ctx: Any) -> Any:
-        """``MaterialLibrary.bind_group_layout``, or a copy of it.
-
-        The mask is FRAGMENT | COMPUTE rather than the FRAGMENT this pass alone needs
-        because the groups being bound were built against the shipped layout, and the
-        structural match includes the mask.
-        """
-        layout = getattr(ctx, "material_layout", None)
-        if layout is not None:
-            return layout
-        stages = _FS | _CS
-        return self._device.create_bind_group_layout(
-            label="arp-shade-g2",
-            entries=[
-                _sampler_entry(0, stages),
-                _texture_entry(1, stages, wgpu.TextureSampleType.float),
-                _texture_entry(2, stages, wgpu.TextureSampleType.float),
-                _buffer_entry(3, stages, MATERIAL_SIZE,
-                              wgpu.BufferBindingType.read_only_storage),
-            ],
-        )
-
     def _sync_input_group(self, ctx: Any, targets: Any) -> None:
         """Group 3: the pass's inputs, which belong to ``ArpTargets``, not to the draw set."""
         draws = self._draw_set(ctx)
@@ -1519,62 +1617,6 @@ class ArpShadeStage(_RasterStage):
             ],
         ))
         self._input_key = key
-
-    def _shadow_sampler(self) -> Any:
-        """A clamp-to-edge filtering sampler for the shadow map.
-
-        Not the material library's: that one repeats, which is right for a UV that walks
-        off the end of a texture map and wrong for a shadow map whose edge is the edge of
-        the light's frustum. Permanent because nothing in the scene changes it.
-        """
-        if self._neutral_sampler is None:
-            self._neutral_sampler = self._track(self._device.create_sampler(
-                label="arp-shade-shadow-sampler",
-                address_mode_u="clamp-to-edge",
-                address_mode_v="clamp-to-edge",
-                address_mode_w="clamp-to-edge",
-                mag_filter="linear",
-                min_filter="linear",
-                mipmap_filter="nearest",
-            ))
-        return self._neutral_sampler
-
-    def _neutral_group(self) -> Any:
-        """A group 2 bind group that nothing reads, for the calls that shade no material.
-
-        The ground call needs one: ``arp_shade.wgsl`` declares the material library and
-        never touches it on the plane branch, and wgpu rejects a draw whose declared group
-        is unbound (``renderer.py``'s module docstring, and SPEC 4).
-        """
-        if self._neutral_group_cached is not None:
-            return self._neutral_group_cached
-        device = self._device
-        if self._neutral_texture is None:
-            self._neutral_texture = self._track(device.create_texture(
-                label="arp-shade-neutral-texture", size=(1, 1, 1),
-                dimension=wgpu.TextureDimension.d2, format="rgba8unorm", sample_count=1,
-                usage=int(wgpu.TextureUsage.TEXTURE_BINDING) | int(wgpu.TextureUsage.COPY_DST),
-            ))
-            device.queue.write_texture(
-                {"texture": self._neutral_texture, "mip_level": 0,
-                 "origin": {"x": 0, "y": 0, "z": 0}},
-                bytes((255, 255, 255, 255)),
-                {"bytes_per_row": 4, "rows_per_image": 1}, (1, 1, 1))
-        buffer = self._storage("_neutral_buffer", "arp-shade-neutral-material",
-                               bytes(MATERIAL_SIZE))
-        group = device.create_bind_group(
-            label="arp-shade-g2-neutral",
-            layout=self._layout_pair[2],
-            entries=[
-                {"binding": 0, "resource": self._shadow_sampler()},
-                {"binding": 1, "resource": self._neutral_texture.create_view()},
-                {"binding": 2, "resource": self._neutral_texture.create_view()},
-                {"binding": 3, "resource": {"buffer": buffer, "offset": 0,
-                                            "size": MATERIAL_SIZE}},
-            ],
-        )
-        self._neutral_group_cached = self._track_set(group)
-        return self._neutral_group_cached
 
     def _encode(self, encoder: Any, ctx: Any, targets: Any) -> None:
         width, height = self._extent(targets)

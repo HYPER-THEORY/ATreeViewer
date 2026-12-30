@@ -63,8 +63,7 @@
 // A deferred pass has no varyings: one full-screen triangle covers texels written by
 // many different draws. So the visibility texel is resolved back to its surface:
 // draw id -> ArpDraw -> the primitive's three slots inside this record's range -> the
-// three vertex records -> barycentric weights from the world position the depth buffer
-// gives back.
+// three vertex records -> barycentric weights from the triangle the camera projects.
 // Both rasters name the primitive the same way. arp_mesh.wgsl derives it as
 // prim_base + slot / 3u over the same index list; the indexed arm that draws today --
 // arp_mesh_indexed.wgsl, reached by draw_indexed from the visibility stage -- reads it
@@ -72,10 +71,25 @@
 // re-derivation of it, and the subtraction of prim_base at the read-back is what turns
 // that shared name back into the draw-local slot both helpers index by.
 //
-// The weights come from the unprojected point rather than from the rasterizer, so they
-// are only as good as the depth buffer's precision: a texel on a steep surface lands a
-// float32 epsilon off the plane and the weights inherit it. That is the cost of not
-// storing attributes, and it buys the one raster that serves every material.
+// The weights are the rasterizer's own (dev8d, porting dev6's 6c510db): the three corners
+// go back through the camera matrix the visibility raster drew with, the fragment centre
+// is taken as exact, and the area ratios are formed in the projected plane and divided by
+// each corner's clip.w. That is what the hardware interpolation the visibility raster's
+// alpha-margin rule just measured the texel with does, and it is the only form that
+// survives a card seen near edge-on. The form this file used before -- a world-space
+// barycentric of the point arp_depth unprojects at the texel -- is algebraically the
+// same thing in exact arithmetic, and it diverges on exactly one triangle: a card seen
+// near edge-on, whose short world axis is a few thousandths of a unit while the whole
+// scene window sits in depth 0.993 to 0.996. The rebuilt point misses that plane by more
+// than the sliver is long, the dot-product form divides by |e0 x e1|^2 of it and hands
+// back weights around plus-minus 30, and a uv interpolated with them lands somewhere
+// else in the atlas -- which the alpha-margin rule above then answers with a discard,
+// and the texel that the visibility raster correctly handed to this card comes out black
+// anyway. Measured on the tier D cherry at 1280x720: with the margin rule in the
+// visibility raster alone, 18 of the 94 pure-black texels survived, every one of them a
+// winner whose hardware uv kept the fragment while the reconstructed uv sampled the
+// transparent margin (wmin at or under 0). With the weights on the projected plane the
+// census goes to zero. The cost is three matrix multiplies per shaded texel.
 //
 // A full-screen triangle has no implicit gradients, so EVERY texture read here is
 // either a textureLoad with an integer coordinate or a textureSampleLevel with an
@@ -109,10 +123,18 @@
 // ---------------------------------------------------------------------------
 // What this pass cannot do yet, and where it shows up
 // ---------------------------------------------------------------------------
-// * An alpha clipped quad occludes the surface behind it in the visibility raster,
-//   which binds no material and so cannot run the clip test. The quad's texels survive
-//   the raster, get clipped here, and go back to the clear value: a hole instead of the
-//   background surface. The fix is an alpha-aware visibility pass, not a change here.
+// * An alpha clipped quad used to occlude the surface behind it in the visibility
+//   raster, which bound no material and so could not run the clip test. The quad's
+//   texels survived the raster, got clipped here, and went back to the clear value: a
+//   hole instead of the background surface. dev8d moved the fix where it belongs, into
+//   the indexed visibility raster (arp_mesh_indexed.wgsl's alpha-margin rule): a margin
+//   fragment loses the texel there, the surface behind it wins, and by the time this
+//   pass runs the texel names a surface that survives its own clip. This pass's discard
+//   below stays, and is still the owner of the clip for anything the raster admits: a
+//   texel whose winner fails the clip HERE now means the two rasters disagreed about
+//   the fragment, which is a defect to diagnose, not the design. The non-indexed
+//   fallback raster keeps the pre-dev8d behaviour -- documented as the known defect it
+//   is in arp_mesh.wgsl's header.
 // * No motion vectors: SPEC 5 gives TAA the previous frame's view_proj, so a moving
 //   camera reprojects the whole buffer, which is dev5's problem, not this one.
 // * The ground has no material row, so it is lit with two constants instead of a table
@@ -196,30 +218,85 @@ fn arp_shade_load_vertex(draw: ArpDraw, params: DrawParams, slot: u32) -> ArpSur
     return v;
 }
 
-// Weights of a point on (or a rounding step off) the triangle p0 p1 p2, by the
-// projected dot product form: it needs no cross product, no dominant axis choice and
-// no area sign, and it degrades to a clamp rather than to a NaN on a sliver.
-fn arp_shade_barycentric(p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
-    let e0 = p1 - p0;
-    let e1 = p2 - p0;
-    let e2 = p - p0;
-    let d00 = dot(e0, e0);
-    let d01 = dot(e0, e1);
-    let d11 = dot(e1, e1);
-    let d20 = dot(e2, e0);
-    let d21 = dot(e2, e1);
-    let denom = d00 * d11 - d01 * d01;
-    // A degenerate triangle has no weights. Falling back to the first vertex keeps the
-    // attributes finite, which is what the shipped channels would rather show than a
-    // NaN, and the visibility raster cannot leave a degenerate triangle covering a
-    // texel in the first place: it has no area to cover.
-    if (abs(denom) < 1.0e-12) {
+// The texel's own centre in the projected plane, in the convention
+// arp_abi.wgsl's arp_world_from_depth uses for the same point: x right, y UP (the
+// framebuffer's y runs down, the ndc's up), both across [-1, 1], and the +0.5 that is
+// the raster's coverage sample rather than the texel's corner.
+fn arp_shade_frag_ndc(cam: ArpCamera, coord: vec2i) -> vec2<f32> {
+    let size = vec2<f32>(cam.screen.x, cam.screen.y);
+    return vec2<f32>(
+        2.0 * (f32(coord.x) + 0.5) / size.x - 1.0,
+        1.0 - 2.0 * (f32(coord.y) + 0.5) / size.y
+    );
+}
+
+// The rasterizer's own corner positions. A hardware raster does not interpolate on the
+// ndc coordinates as given: it first quantizes every projected position to a fixed-point
+// sub-pixel grid -- 1/256 of a framebuffer pixel, the 8 sub-pixel bits Vulkan guarantees
+// -- and both its coverage test and its varying interpolation then run on the quantized
+// corners. For most triangles the quantization is noise; for the sliver this pass exists
+// to shade it is not: a card seen edge-on projects 0.2-0.7 texels wide, half a sub-pixel
+// step moves its edges a visible fraction of that, and the texel centre can sit inside
+// the quantized triangle while outside the exact one. The reconstruction therefore snaps
+// the same way, measured on the tier D cherry at 1280x720: at the one sliver where the
+// exact positions gave weights of (1.32, -0.04, -0.27) -- the fragment outside the
+// reconstructed triangle, the uv extrapolated into the atlas's transparent margin -- the
+// 1/256 snap gave (0.57, 0.05, 0.38) and matched the hardware's own implied weights
+// there to 1.7e-5 in uv.
+fn arp_shade_snap_ndc(cam: ArpCamera, n: vec2<f32>) -> vec2<f32> {
+    let size = vec2<f32>(cam.screen.x, cam.screen.y);
+    let fb = vec2<f32>((n.x * 0.5 + 0.5) * size.x, (0.5 - n.y * 0.5) * size.y);
+    let q = floor(fb * 256.0 + vec2<f32>(0.5, 0.5)) / 256.0;
+    return vec2<f32>(2.0 * q.x / size.x - 1.0, 1.0 - 2.0 * q.y / size.y);
+}
+
+// Weights of a fragment inside the triangle n0 n1 n2, measured where the raster measured
+// it: in the PROJECTED plane, from the fragment centre and the corners' ndc positions, by
+// the 2D area form.
+//
+// Not from the world-space triangle, which is what this function used to do. The two are
+// the same point in exact arithmetic -- a world-space barycentric of a point on a plane is
+// the perspective-correct screen-space one -- and they diverge on the one triangle that
+// matters. A card seen near edge-on has a sliver whose world-space extent along one axis
+// is a few thousandths of a unit while its depth is read from a buffer whose whole scene
+// window is 0.993 to 0.996, so the rebuilt point misses the plane by more than the sliver
+// is long: the projected-dot form divides by |e0 x e1|^2 of that thin parallelogram and
+// returns weights of +-30, and the uv interpolated with them lands somewhere else in the
+// atlas entirely.
+//
+// The screen-space form has no such sensitivity, because its numerator is the fragment
+// centre -- an exact value this pass is handed -- and not a point recovered from the depth
+// buffer. A sliver's projected area is small, but the ratio the coverage rule already
+// chose is representable: the fragment is inside the projected triangle by construction,
+// which is what the raster's own edge functions test.
+fn arp_shade_barycentric(n0: vec2<f32>, n1: vec2<f32>, n2: vec2<f32>,
+                         p: vec2<f32>) -> vec3<f32> {
+    let e0 = n1 - n0;
+    let e1 = n2 - n0;
+    let e2 = p - n0;
+    let den = e0.x * e1.y - e0.y * e1.x;
+    // A triangle with no projected area covers no texel, so reaching this branch means the
+    // record is degenerate rather than thin. Falling back to the first vertex keeps the
+    // attributes finite, which is what the shipped channels would rather show than a NaN.
+    if (abs(den) < 1.0e-12) {
         return vec3<f32>(1.0, 0.0, 0.0);
     }
-    let inv = 1.0 / denom;
-    let w1 = (d11 * d20 - d01 * d21) * inv;
-    let w2 = (d00 * d21 - d01 * d20) * inv;
-    return vec3<f32>(1.0 - w1 - w2, w1, w2);
+    // u is corner 1's weight: cross e2 with e1 and the n0 term drops out, so
+    // (e2 x e1) / (e0 x e1) = u in p - n0 = u * e0 + v * e1. v is corner 2's weight,
+    // by the symmetric argument against e0. dev8e measured the swapped spelling --
+    // v holding corner 1's cross product and u corner 2's -- on the tier D cherry at
+    // 1280x720: at every one of the 70 residual pure-black texels the returned weights
+    // were corner 1 and 2's exchanged (measured w [0.083, 0.107, 0.810] against the
+    // hardware's implied [0.085, 0.806, 0.110] at the same texel), every affected uv
+    // landed in the atlas's transparent margin though the hardware uv was fully opaque
+    // (map alpha 0.0 against 0.995), and shade_fragment's clip then discarded the
+    // fragment the visibility raster had admitted -- the texel went back to the clear
+    // value and came out pure black. With the weights assigned as below the rebuilt uv
+    // matches the hardware's to 2.4e-3 worst case over those 70 texels, which is
+    // sub-pixel snapping, and the atlas alpha agrees with the raster's own sample.
+    let u = (e2.x * e1.y - e2.y * e1.x) / den;
+    let v = (e0.x * e2.y - e0.y * e2.x) / den;
+    return vec3<f32>(1.0 - u - v, u, v);
 }
 
 fn arp_shade_mix3(a: f32, b: f32, c: f32, w: vec3<f32>) -> f32 {
@@ -299,11 +376,6 @@ fn arp_shade_asset(coord: vec2i, position: vec4<f32>) -> vec4<f32> {
     let draw = arp_draws[vis.x];
     let params = arp_draw_params[draw.params_row];
 
-    let depth = textureLoad(arp_depth, coord, 0);
-    // The same unprojection arp_mesh.wgsl's raster was jittered by, so the rebuilt
-    // point lies on the triangle the raster covered rather than on an unjittered copy.
-    let world = arp_world_from_depth(arp_camera, coord, depth);
-
     // ``vis.y`` is the primitive's index in the MERGED list, while
     // arp_shade_load_vertex takes the slot the way arp_mesh.wgsl's draw did: relative to
     // this record, because it adds ``draw.index_base`` itself. Subtracting prim_base is what
@@ -313,7 +385,38 @@ fn arp_shade_asset(coord: vec2i, position: vec4<f32>) -> vec4<f32> {
     let p0 = arp_shade_load_vertex(draw, params, prim_local * 3u);
     let p1 = arp_shade_load_vertex(draw, params, prim_local * 3u + 1u);
     let p2 = arp_shade_load_vertex(draw, params, prim_local * 3u + 2u);
-    let w = arp_shade_barycentric(p0.world, p1.world, p2.world, world);
+
+    // The three corners through the raster's own matrix -- ``arp_camera.view_proj`` carries
+    // the same jitter arp_mesh.wgsl drew with, so the projected triangle is the one that
+    // covered this texel and not an unjittered copy of it. One reciprocal per corner serves
+    // both the ndc position and the perspective weight, and the guard is arp_texel's: a
+    // corner on the eye plane keeps the weights finite instead of handing back a NaN.
+    let c0 = arp_clip(arp_camera, p0.world);
+    let c1 = arp_clip(arp_camera, p1.world);
+    let c2 = arp_clip(arp_camera, p2.world);
+    let i0 = select(1.0, 1.0 / c0.w, abs(c0.w) > 1.0e-6);
+    let i1 = select(1.0, 1.0 / c1.w, abs(c1.w) > 1.0e-6);
+    let i2 = select(1.0, 1.0 / c2.w, abs(c2.w) > 1.0e-6);
+    let lw = arp_shade_barycentric(arp_shade_snap_ndc(arp_camera, c0.xy * i0),
+                                   arp_shade_snap_ndc(arp_camera, c1.xy * i1),
+                                   arp_shade_snap_ndc(arp_camera, c2.xy * i2),
+                                   arp_shade_frag_ndc(arp_camera, coord));
+    // A varying is constant along a ray, not across the screen: each corner's weight has to
+    // be divided by its own clip.w before the sum is normalised, which is the difference
+    // between the uv the hardware interpolates and one that is merely linear in the
+    // projected triangle. ``tot`` is that interpolated 1/w, so it is positive for any
+    // corner in front of the eye; the guard leaves the fallback for the degenerate case.
+    let pw = vec3<f32>(lw.x * i0, lw.y * i1, lw.z * i2);
+    var w = vec3<f32>(1.0, 0.0, 0.0);
+    let tot = pw.x + pw.y + pw.z;
+    if (abs(tot) > 1.0e-9) {
+        w = pw / tot;
+    }
+    // The surface point comes off the same weights as every other attribute, so it lies on
+    // the triangle by construction. That is why this branch stopped reading arp_depth: the
+    // texel's window value and this point are the same place, and the point is the one that
+    // stays on the surface when the triangle is a sliver.
+    let world = arp_shade_mix3v3(p0.world, p1.world, p2.world, w);
 
     // Interpolate, then hand the shipped dispatch the varyings it expects.
     var vary: Varyings;

@@ -9,8 +9,8 @@
 //         less-than test and a depth write.
 // Writes  NOTHING else. No colour, no normal, no material index and no shadow term
 //         live in this pass: arp_shade.wgsl resolves all of them from the id written
-//         here, which is what lets one raster serve every material without a group 2
-//         bind per draw (SPEC 0, core trade-off).
+//         here (SPEC 0, core trade-off). The indexed form's alpha-margin rule binds a
+//         group 2 per draw to DECIDE coverage, and still writes only the id word.
 //
 // Include chain (SPEC 14): arp_abi.wgsl only. common.wgsl is deliberately NOT
 // prefixed: the fragment stage evaluates nothing, and the two DrawParams lanes this
@@ -71,13 +71,21 @@
 // Vertex record layout: eight 16 byte vec4 slots, stride 128 (geometry.VERTEX_STRIDE),
 // the layout mesh.wgsl documents slot by slot. Slot 0 is the only one this pass reads.
 //
-// Alpha is not resolved here
-// -------------------------
-// A cutout leaf quad covers every texel under it because the visibility pass binds no
-// material and therefore cannot run the alpha_clip test. arp_shade.wgsl discards those
-// texels, so the pixel goes to whatever the clear left rather than to the surface
-// behind: a deferred pass without an alpha-aware depth prepass. Documented in
-// render/advrender/raster.py and in arp_shade.wgsl's header.
+// Alpha is not resolved here -- in this file
+// -----------------------------------------
+// A cutout leaf quad covers every texel under it because this pass binds no material and
+// therefore cannot run the alpha_clip test. arp_shade.wgsl discards those texels, so the
+// pixel goes to whatever the clear left rather than to the surface behind: a deferred
+// pass without an alpha-aware depth prepass. Documented in render/advrender/raster.py
+// and in arp_shade.wgsl's header.
+//
+// dev8d moved the fix into the indexed form: ``fs_indexed`` in arp_mesh_indexed.wgsl
+// reads the material library the shade pass binds and discards a fragment whose map
+// alpha loses the shipped clip test, so the texel falls to the surface behind -- which
+// is what the shipped forward pass's 4x MSAA had been showing at those texels. THIS
+// file still carries no such rule: a device without ``primitive-index`` draws the
+// non-indexed entry points below and keeps the pre-dev8d behaviour, recorded here as
+// the known defect it is rather than silently half-fixed.
 
 struct ArpVisibilityVarying {
     @builtin(position) clip: vec4<f32>,

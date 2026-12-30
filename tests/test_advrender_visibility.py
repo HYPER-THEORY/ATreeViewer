@@ -1196,7 +1196,7 @@ class _CpuRenderPass(object):
 
     def set_bind_group(self, *args, **kwargs):
         # type: (*object, **object) -> None
-        pass
+        self.ops.append(("set_bind_group", args))
 
     def set_pipeline(self, pipeline):
         # type: (object) -> None
@@ -1236,6 +1236,14 @@ class _CpuEncoder(object):
     def begin_render_pass(self, **kwargs):
         # type: (**object) -> _CpuRenderPass
         return _CpuRenderPass(self.bound, self.binds, self.ops)
+
+
+class _CpuTexture(_CpuStub):
+    """Enough of a texture for ``_neutral_group``: one view, the stub it came from."""
+
+    def create_view(self, **kwargs):
+        # type: (**object) -> _CpuStub
+        return _CpuStub("texture_view")
 
 
 class _CullDevice(object):
@@ -1281,6 +1289,18 @@ class _CullDevice(object):
     def create_bind_group(self, **kwargs):
         # type: (**object) -> _CpuStub
         return _CpuStub("bind_group")
+
+    def create_texture(self, **kwargs):
+        # type: (**object) -> _CpuTexture
+        return _CpuTexture("texture")
+
+    def write_texture(self, *args, **kwargs):
+        # type: (*object, **object) -> None
+        pass
+
+    def create_sampler(self, **kwargs):
+        # type: (**object) -> _CpuStub
+        return _CpuStub("sampler")
 
     def create_render_pipeline(self, **kwargs):
         # type: (**object) -> _CpuStub
@@ -1438,6 +1458,38 @@ class ArpVisibilityCullTest(unittest.TestCase):
         self.assertEqual([p.descriptor["vertex"]["entry_point"] for p in bound],
                          ["vs_mesh", "vs_mesh", "vs_voxel", "vs_voxel"],
                          "the row kind does not select the entry point")
+
+    def test_the_alpha_margin_inputs_are_bound_per_row(self):
+        # type: () -> None
+        """dev8d: group 1 carries the frame once, group 2 the record's Material row.
+
+        A record without a material group keeps the neutral group -- zeroed ``Material``,
+        model 0, no base colour map -- whose rule outcome is "keep": coverage is what it
+        was before the rule existed, and the id buffer still names a surface for every
+        texel a record covers. The shade pass skips such a record instead, which is right
+        there: an unshaded texel must not lose its visibility owner.
+        """
+        device = _CullDevice()
+        ctx = _cull_context(self.FLAGS)
+        stage = raster_module.ArpVisibilityStage(device)
+        try:
+            stage.ensure(ctx)
+            encoder = device.create_command_encoder(label="arp-cpu")
+            stage.encode(encoder, ctx, ctx.targets)
+            ops = list(encoder.ops)
+        finally:
+            stage.dispose()
+        frame_binds = [args for name, args in ops
+                       if name == "set_bind_group" and args[0] == 1]
+        self.assertEqual(len(frame_binds), 1, ops)
+        self.assertIs(frame_binds[0][1], ctx.frame_group,
+                      "group 1 is not the frame context's own FrameUniform group")
+        row_binds = [args for name, args in ops
+                     if name == "set_bind_group" and args[0] == 2]
+        self.assertEqual(len(row_binds), len(self.FLAGS), ops)
+        neutral = row_binds[0][1]
+        self.assertTrue(all(args[1] is neutral for args in row_binds),
+                        "records without a material group must share one neutral group")
 
     def test_a_repeated_variant_is_not_rebound(self):
         """``set_pipeline`` is a state write, so a row may inherit the row before it.
@@ -1680,6 +1732,49 @@ class ArpVisibilityIndexedTest(unittest.TestCase):
                         "Built-in PrimitiveIndex is not available at this stage",
                         "it is an entry file and cannot be included"):
             self.assertIn(finding, text, "the header no longer records: %s" % finding)
+
+    def test_the_alpha_margin_rule_lives_in_the_indexed_raster(self):
+        # type: () -> None
+        """dev8d: the visibility raster runs the shipped clip test on the map alpha.
+
+        The census this rule answers: 94 pure-black texels that survived with every
+        occlusion term off, each one a sub-pixel sliver of a cutout leaf quad that won
+        the single-sample raster at the texel centre and whose uv landed in the atlas's
+        fully transparent margin (GPU probes: base colour (0,0,0), alpha 0.00, 94 of 94).
+        The rule discards such a fragment so the surface behind owns the texel, and it
+        must read the SAME Material words and clip threshold the shade pass reads --
+        one dialect, not two. The voxel gate keeps the box soup out of it: a voxel's
+        color.a is NDF data, and its records carry no map.
+        """
+        stage = raster_module.ArpVisibilityStage
+        self.assertEqual(stage.INDEXED_INCLUDES, ("common",),
+                         "the rule reads common.wgsl's Material struct and mat_* helpers")
+        indexed = _install_loader_stand_in().read_arp_source(
+            stage.INDEXED_SHADER, stage.INDEXED_INCLUDES)
+        for token in ("@group(1) @binding(0) var<uniform> Frame: FrameUniform;",
+                      "@group(2) @binding(0) var MapSampler: sampler;",
+                      "@group(2) @binding(3) var<storage, read> Mat: Material;",
+                      "ARP_FLAG_VOXEL", "mat_has_base_color_map", "mat_alpha_clip",
+                      "Frame.alpha_clip", "Mat.base_color.a", "textureSampleLevel",
+                      "discard"):
+            self.assertIn(token, indexed,
+                          "the assembled indexed module lost %r" % token)
+        # The compiled form only: the prose documents the rule, the gate below is on it.
+        code = _code("arp_mesh_indexed.wgsl")
+        self.assertIn("discard", code)
+        self.assertIn("textureSampleLevel", code)
+        # The uv the rule samples is a real attribute of the merged record stream, slot 4
+        # at offset 64 of the 128 byte record, interpolated by the fixed-function fetch.
+        attributes = raster_module.INDEXED_VERTEX_STATE["attributes"]
+        self.assertEqual(attributes[0],
+                         {"format": "float32x4", "offset": 0, "shader_location": 0})
+        self.assertIn({"format": "float32x2", "offset": 64, "shader_location": 1},
+                      attributes)
+        # And the shipped raster stays as it was: the non indexed form has no rule, and
+        # its file must not quietly grow one (its text case below pins the absence).
+        shipped = _code("arp_mesh.wgsl")
+        self.assertNotIn("textureSampleLevel", shipped)
+        self.assertNotIn("discard", shipped)
 
     # ------------------------------------------------------------- the feature gate
     def test_a_device_that_did_not_ask_builds_exactly_the_shipped_three(self):

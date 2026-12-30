@@ -1,9 +1,11 @@
 // arp_mesh_indexed.wgsl -- the ARP visibility raster, indexed form (raster.py).
 //
 // Reads   the same g0 b0/b4/b5 and g3 b0 bindings as arp_mesh.wgsl. The merged streams
-//         arrive as a VERTEX buffer (slot 0, stride 128) and an INDEX buffer instead of
-//         as g3 b1/b2 storage, which is the whole point of this file: a box costs its 8
-//         corner records rather than its 36 expanded ones.
+//         arrive as a VERTEX buffer (slots 0 and 4 of the record, stride 128) and an
+//         INDEX buffer instead of as g3 b1/b2 storage, which is the whole point of this
+//         file: a box costs its 8 corner records rather than its 36 expanded ones.
+//         Since dev8d it also reads g1 b0 (the frame's ``FrameUniform``) and g2 b0..b3
+//         (the material library), the inputs of the alpha-margin rule in ``fs_indexed``.
 // Writes  the same visibility attachment (rgba32uint) with vec4u(draw id, global
 //         primitive id, node id, 1u), and the same depth plane.
 //
@@ -41,8 +43,12 @@
 // verbatim copy of arp_mesh.wgsl's. They are pinned equal by
 // ``tests/test_advrender_visibility.py``: an edit to the shared block of arp_mesh.wgsl
 // that does not move this one with it fails a test rather than drawing a different tree.
-// ``arp_clip`` and every struct come from arp_abi.wgsl, which the loader prefixes and
-// which declares nothing, so the clip half of the position is the same function.
+// ``arp_clip`` and the ABI structs come from arp_abi.wgsl, which the loader prefixes and
+// which declares nothing, so the clip half of the position is the same function. Since
+// dev8d the chain is arp_abi.wgsl + common.wgsl: the alpha-margin rule has to read the
+// same ``Material`` struct and the same ``mat_*`` helpers ``shade_fragment`` reads --
+// one dialect, not two -- and common.wgsl declares no bindings of its own, so SPEC 14
+// lets it be included.
 //
 // The enable directive itself is prepended by ArpVisibilityStage._indexed_source(), not
 // written here, because the loader places this file AFTER arp_abi.wgsl and an enable
@@ -71,6 +77,10 @@ struct ArpIndexedVarying {
     @builtin(position) clip: vec4<f32>,
     @location(0) @interpolate(flat) draw_id: u32,
     @location(1) @interpolate(flat) node_id: u32,
+    // The record's map uv, interpolated perspective-correct (WGSL's default for a
+    // user varying) exactly as the shipped mesh raster and arp_shade.wgsl's
+    // reconstruction both treat it. Slot 4 of the merged record, at offset 64.
+    @location(2) uv0: vec2<f32>,
 };
 
 // ---- verbatim from arp_mesh.wgsl: the bindings the merged draw stream is read through
@@ -79,6 +89,17 @@ struct ArpIndexedVarying {
 @group(0) @binding(5) var<uniform> arp_scratch: vec4<u32>;
 
 @group(3) @binding(0) var<storage, read> arp_draw_params: array<vec4<f32>>;
+
+// ---- dev8d: groups 1 and 2, the inputs of the alpha-margin rule in fs_indexed below.
+// The names and binding slots are arp_shade.wgsl's, spelled identically so a bind group
+// built for the shade pass binds here unchanged -- which is also why raster.py builds
+// the visibility pipeline's groups 1 and 2 from the shipped renderer's own layouts.
+// NormalMap is declared for completeness of the row and read by nothing in this module.
+@group(1) @binding(0) var<uniform> Frame: FrameUniform;
+@group(2) @binding(0) var MapSampler: sampler;
+@group(2) @binding(1) var BaseColorMap: texture_2d<f32>;
+@group(2) @binding(2) var NormalMap: texture_2d<f32>;
+@group(2) @binding(3) var<storage, read> Mat: Material;
 // ---- verbatim from arp_mesh.wgsl: the DrawParams row and its transform
 // One DrawParams record is eight vec4 words: geometry.DRAW_PARAMS_SIZE is 128 BYTES and
 // common.wgsl's DrawParams fills all 32 of its float lanes, so the stride is the byte
@@ -96,18 +117,21 @@ fn arp_row_transform(params_row: u32) -> mat4x4<f32> {
     );
 }
 
-// Slot 0 of one merged vertex record (geometry.VERTEX_STRIDE is 128 bytes, eight vec4
-// lanes, position first), bound by ArpVisibilityStage with array_stride 128 and a single
-// float32x4 attribute at offset 0. mesh.wgsl writes ``Draw.transform * vec4(position.xyz,
-// 1.0)`` and then ``Frame.proj * Frame.view * world``; the first half is the copy above
+// Slots 0 and 4 of one merged vertex record (geometry.VERTEX_STRIDE is 128 bytes, eight
+// vec4 lanes, position first, map uv in slot 4), bound by ArpVisibilityStage with
+// array_stride 128, a float32x4 attribute at offset 0 and a float32x2 at offset 64.
+// mesh.wgsl writes ``Draw.transform * vec4(position.xyz, 1.0)`` and then
+// ``Frame.proj * Frame.view * world``; the first half is the copy above
 // and the second is arp_clip, so this pass and every ARP reprojection agree on the one
-// jittered matrix (arp_abi.wgsl, arp_clip).
-fn arp_visibility_vertex_record(record: vec4<f32>) -> ArpIndexedVarying {
+// jittered matrix (arp_abi.wgsl, arp_clip). The uv rides along unchanged for
+// fs_indexed's alpha-margin rule; the position half alone is what the id and depth are.
+fn arp_visibility_vertex_record(record: vec4<f32>, uv0: vec2<f32>) -> ArpIndexedVarying {
     var out: ArpIndexedVarying;
     let draw = arp_draws[arp_scratch.x];
     let world = arp_row_transform(draw.params_row) * vec4<f32>(record.xyz, 1.0);
     out.clip = arp_clip(arp_camera, world.xyz);
     out.draw_id = arp_scratch.x;
+    out.uv0 = uv0;
     // ArpDraw.node is an i32 and the attachment is unsigned: the bit pattern is stored so
     // ids.unpack_visibility can hand -1 back for a record with no node. The same word the
     // non-indexed entry points write, from the same record.
@@ -120,13 +144,15 @@ fn arp_visibility_vertex_record(record: vec4<f32>) -> ArpIndexedVarying {
 // vs_mesh and vs_voxel do -- a voxel's box corners are records like a mesh's are, and the
 // difference between them is the cull mode the pipeline carries, not the shader.
 @vertex
-fn vs_mesh_indexed(@location(0) record: vec4<f32>) -> ArpIndexedVarying {
-    return arp_visibility_vertex_record(record);
+fn vs_mesh_indexed(@location(0) record: vec4<f32>,
+                   @location(1) uv0: vec2<f32>) -> ArpIndexedVarying {
+    return arp_visibility_vertex_record(record, uv0);
 }
 
 @vertex
-fn vs_voxel_indexed(@location(0) record: vec4<f32>) -> ArpIndexedVarying {
-    return arp_visibility_vertex_record(record);
+fn vs_voxel_indexed(@location(0) record: vec4<f32>,
+                    @location(1) uv0: vec2<f32>) -> ArpIndexedVarying {
+    return arp_visibility_vertex_record(record, uv0);
 }
 
 @fragment
@@ -137,6 +163,44 @@ fn fs_indexed(in: ArpIndexedVarying,
     // arp_mesh.wgsl derives from slot / 3u. arp_shade.wgsl multiplies it back by three to
     // find its three index slots and reads nothing else.
     let draw = arp_draws[arp_scratch.x];
+
+    // ---- The alpha-margin rule (dev8d) ------------------------------------------
+    // Diagnosis, measured on this device with GPU probes reading the visibility and HDR
+    // attachments at the 94 pure-black texels the census had isolated: a sub-pixel
+    // sliver of a leaf quad wins this single-sample raster at the texel centre, its
+    // interpolated uv lands in the atlas's fully transparent margin, and the deferred
+    // shade pass then samples base colour (0,0,0) alpha 0.00 there -- 94 of 94, reached
+    // and margin, on every affected texel. The Megaplant leaf model never clips and
+    // never multiplies by the map alpha, so the radiance is 0 and the tone mapper lands
+    // the pixel at pure black. The shipped forward pass shows the leaf behind instead
+    // because its 4x MSAA resolves the sliver at one sample of four. arp_shade.wgsl's
+    // header names the missing owner: "The fix is an alpha-aware visibility pass, not a
+    // change here." This is that pass, for the indexed form real devices draw with.
+    //
+    // The rule is shade_fragment's clip test, with two deliberate deviations, both
+    // because that test answers "what does the pixel show" and this one answers "what
+    // surface owns the texel":
+    //   * the Megaplant never-clip gate is NOT carried over. It exists so the debug
+    //     view does not fade with the silhouette channel -- shipped dilutes margin
+    //     fragments through its MSAA resolve, and SPEC 5.2's single sample has no
+    //     resolve to hide behind. A margin sliver that survives here still shows the
+    //     black it showed, so it must lose the texel here.
+    //   * the vertex-colour opacity factor is not multiplied in. This stage fetches
+    //     slots 0 and 4 only, and a voxel's color.a is NDF anisotropy/coverage data
+    //     (docs/FORMAT.md 5.2), not opacity. The material row's base_color.a IS read,
+    //     as in shade_fragment.
+    // Voxel records keep the old behaviour by the ARP_FLAG_VOXEL gate below -- and a
+    // record with no material group is bound the neutral zeroed Material, whose "no
+    // base colour map" keeps the fragment, so coverage is what it was before the rule.
+    if ((draw.flags & ARP_FLAG_VOXEL) == 0u && mat_has_base_color_map(Mat) > 0u) {
+        let clip = select(Frame.alpha_clip, mat_alpha_clip(Mat),
+                          mat_alpha_clip(Mat) >= 0.0);
+        let bc = textureSampleLevel(BaseColorMap, MapSampler, in.uv0, f32(Frame.mip));
+        if (Mat.base_color.a * bc.a < clip) {
+            discard;
+        }
+    }
+
     // w = 1 marks "a surface owns this texel"; a cleared texel stays vec4u(0,0,0,0), so a
     // miss remains distinguishable from draw 0 (SPEC 5.1). Same store as fs_main.
     return vec4<u32>(in.draw_id, draw.prim_base + prim, in.node_id, 1u);
