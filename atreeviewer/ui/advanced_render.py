@@ -1784,7 +1784,7 @@ class AdvancedRenderTab(QWidget):
                 Qt.PointingHandCursor if clickable else Qt.ArrowCursor)
         for widget, base in row.tips:
             widget.setToolTip(_marked_tip(spoken, base))
-            widget.setAccessibleDescription(spoken)
+            widget.setAccessibleDescription(arp_strings.display_sentence(spoken))
 
     # ------------------------------------------------------- gate readout doors
     def is_inert(self, name: str) -> bool:
