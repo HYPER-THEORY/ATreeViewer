@@ -749,9 +749,12 @@ class TableModelTest(unittest.TestCase):
         same failure the label pass was convened for, in the one sentence long enough that nobody
         reads it next to the control it describes.
 
-        The note now takes the name through a slot filled from ``params`` at call time, which is
-        what makes this assertable without a Qt: the panel is a view of the table, so a label it
-        quotes has to be the table's, and a literal copy of one is exactly what goes stale.
+        The note that started this is gone -- ruling 10.113 deleted the panel's prose lanes, so
+        there is no master-off sentence left to drift -- and the half of this case that outlives it
+        is the stronger one: the panel may not hold a literal copy of a table name anywhere at all.
+        A lane that quoted the label wrongly is the same lane the ruling removed; pinning that no
+        string in the view repeats a name the table owns covers every lane, including ones written
+        later, and needs no Qt and no note to exist.
         """
         master = params.label(params.MASTER_KEY)
         heading = params.GROUP_TITLES[params.GROUP_MASTER]
@@ -764,13 +767,6 @@ class TableModelTest(unittest.TestCase):
                          "a second copy of a name is the copy that goes stale -- the master-off "
                          "note did exactly that, pointing at a row called \"Enable Advanced Render "
                          "Pipeline\" that the table never shipped" % (master, heading))
-        note = _source_assignments(PANEL_SOURCE, ("MASTER_OFF_NOTE",))["MASTER_OFF_NOTE"]
-        text = note.value if isinstance(note, ast.Constant) else ""
-        self.assertIn("{0} ({1})", text,
-                      "the master-off note no longer fills the switch's name and key from "
-                      "params at call time, so it can drift off the table again")
-        self.assertIn("Nothing on this panel has an effect yet", text,
-                      "the note's own opening moved; tests/test_advrender_panel.py pins it")
 
     def test_a_renamed_label_still_names_the_thing_the_row_moves(self):
         """Four labels are pinned to the fact that makes their row findable.

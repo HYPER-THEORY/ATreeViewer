@@ -1373,18 +1373,21 @@ class TestQuietRowsSayWhy(_PanelCase):
     def test_the_sentence_reaches_every_way_a_row_is_read(self):
         """Colour, tooltip, reader, property: a mark a person has to hover for is not an answer.
 
-        The stand-in sentence runs past :data:`atreeviewer.ui.arp_strings.TIP_LIMIT`, so the hover is
-        the one lane that cannot carry it whole: ``compose_tip`` spends the blurb first and the
-        reason after that is cut at the last whole word.  The untouched sentence therefore has to
-        show in the reader lane and on the row's property, which is what the second half of this case
-        measures.
+        The merged table writes the quiet sentence inside :data:`atreeviewer.ui.arp_strings.TIP_LIMIT`,
+        so the ceiling is a fixed point here rather than a cut: ``arp_strings.tip`` hands the sentence
+        back whole, and every lane -- tooltip, reader, property -- carries that same whole sentence.
+        A hover that needed trimming would be the finding this case is written to catch, which is why
+        the equality below is asserted rather than the truncation the pre-merge row asked for.
         """
         _install_swallow(self)
         tab = self.open_panel_on(enable=True)
         reason = tab.quiet_reason("dfao.resolution")
         self.assertTrue(reason, "the installed entry bought no sentence at all")
         spoken = arp_strings.tip(reason)
-        self.assertLess(len(spoken), len(reason), "the shipped sentence fits under the ceiling")
+        self.assertLessEqual(len(reason), arp_strings.TIP_LIMIT,
+                             "the quiet sentence leaves the ceiling, so a hover shows a cut one")
+        self.assertEqual(spoken, reason,
+                         "a sentence inside the ceiling is not its own fixed point")
         for control in self._controls(tab, "dfao.resolution"):
             self.assertTrue(control.toolTip().startswith(spoken),
                             "{0} says {1}".format(control.metaObject().className(),
