@@ -367,6 +367,13 @@ class DockManager(QObject):
         #: settles somewhere else is the silent fallback ruling 10.71 forbids, so the refusal is
         #: kept where a caller can read it (:meth:`balance_note`).
         self._balance_notes: Dict[str, str] = {}
+        #: group key -> the (room, floors) that produced the note on record.  A settle replay runs a
+        #: beat after the pass that took a caller's split back, and by then the split on screen *is*
+        #: the arrangement's own, so that pass has nothing new to report.  The refusal it would
+        #: repeat is no less true for being re-checked, so an unchanged anchor keeps the note instead
+        #: of retiring it; a changed room or a changed floor means the numbers in the line are stale,
+        #: and then it goes (ruling 10.116).
+        self._note_anchors: Dict[str, tuple] = {}
         #: The last line handed to :attr:`balance_note_changed`.  The signal carries an edge rather
         #: than a value, so this is what keeps a re-asked refusal from being announced twice.
         self._balance_note_sent = ""
@@ -538,6 +545,8 @@ class DockManager(QObject):
             pass
         self._balance_notes = {key: note for key, note in self._balance_notes.items()
                               if tab_id not in str(key).split("|", 1)[0].split(",")}
+        self._note_anchors = {key: shape for key, shape in self._note_anchors.items()
+                             if key in self._balance_notes}
         # Released *before* the unmount, while the content widget is still alive.
         # CONTRACT.md section 9.2: a rendercanvas whose Qt widget is deleted while a
         # renderer still holds its texture aborts the process (exit 139), and that
@@ -719,6 +728,7 @@ class DockManager(QObject):
         # And so are the refusals: a note about a split this rebuild is replacing is a report about
         # an arrangement that is no longer on screen.
         self._balance_notes = {}
+        self._note_anchors = {}
         self._publish_balance_note()
         if panels:
             # Detach first: tabify/split state is sticky, and re-adding in the
@@ -1359,15 +1369,29 @@ class DockManager(QObject):
                 # kept holding whatever an earlier group wrote.  Say what broke, and name the docks.
                 self._balance_notes[key] = "{0} could not be asked for a split: {1}".format(
                     ", ".join("'{0}'".format(one.tab_id) for one in live), exc)
+                # Not a refusal the current room and floors explain, so it is not anchored: the next
+                # pass that has nothing to say retires it rather than hiding behind its shape.
+                self._note_anchors.pop(key, None)
                 self._publish_balance_note()
                 return False
             if self._agrees(got, asked):
                 note = self._refusal_note(live, orientation, raw, asked, got, floors, side,
                                           landed=True, owners=owners, overridden=overridden)
+                shape = (int(side), tuple(floors))
                 if note:
                     self._balance_notes[key] = note
+                    self._note_anchors[key] = shape
+                elif overridden is not None and self._note_anchors.get(key) == shape:
+                    # Nothing to report on *this* pass because the split on screen is already the one
+                    # the arrangement asked for -- which is what the pass that wrote the note delivered
+                    # a beat ago.  The caller's ask is still the thing being refused, and neither the
+                    # room nor the floors that decide that answer moved, so the line stays on record.
+                    # Without this, the replay a settle runs after its own ``resizeDocks`` clears the
+                    # only disclosure there is and a narrow ask goes silently.
+                    pass
                 else:
                     self._balance_notes.pop(key, None)
+                    self._note_anchors.pop(key, None)
                 self._publish_balance_note()
                 return True
             if got == previous:
@@ -1376,6 +1400,7 @@ class DockManager(QObject):
         self._balance_notes[key] = self._refusal_note(
             live, orientation, raw, asked, got, floors, side, owners=owners,
             overridden=overridden)
+        self._note_anchors[key] = (int(side), tuple(floors))
         self._publish_balance_note()
         return False
 
@@ -1510,7 +1535,10 @@ class DockManager(QObject):
         a replay taking back a split somebody else put on screen, whether they reached it by
         :meth:`QMainWindow.resizeDocks` or by hand on a splitter.  The last is what a refused ask
         produces: a dock that will not go under its own content sits still while the caller believes
-        it moved, and the only trace of the refusal is the geometry that came back.
+        it moved, and the only trace of the refusal is the geometry that came back.  That line outlives
+        the pass which wrote it for as long as the room and the floors it names are unchanged, because
+        the pass that puts the arrangement back is followed by one that finds the split already in
+        place, and that one would otherwise report the refusal cleared.
         The second one is what the Advanced Render panel does to the frame at the default window:
         the ratio promises 806 px and the rows take 177 of them, and the read back agrees with an
         ask that had already been cut, so the only way to see it is this note.  Empty whenever every
@@ -1618,6 +1646,8 @@ class DockManager(QObject):
                 held.add(self._group_key(live, orientation))
         self._balance_notes = {key: note for key, note in self._balance_notes.items()
                                if key in held}
+        self._note_anchors = {key: shape for key, shape in self._note_anchors.items()
+                             if key in self._balance_notes}
         self._publish_balance_note()
         moved = False
         # A replay takes back a split somebody else put on screen, and the note has to say so -- but
