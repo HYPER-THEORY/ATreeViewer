@@ -22,6 +22,9 @@ Per requested width it emits
   * ``popup_<kind>.png`` -- only with ``--popups``: the open list of one count row and one mode
     row.  A ``QComboBox`` list is its own top level, so it is never inside ``tab.grab()`` and
     has to be grabbed off the container widget instead.
+  * ``tip_<row>.png``  -- only with ``--tooltips``: the label Qt *paints* for a row's tooltip,
+    for one row of each kind (or for the rows ``--tip-rows`` names).  See the tooltip section
+    below for why the string read off ``widget.toolTip()`` is not the same claim.
 
 The manifest is the part a later run is judged against.  For every row object name it
 records ``demand`` (``row.host.minimumSizeHint().width()``), ``width`` (what the row was
@@ -48,16 +51,60 @@ The resolved font of a real row label is recorded for exactly that reason, and
 ``QT_QPA_PLATFORM`` is forced to ``windows`` so the grab goes through the real native
 style rather than the offscreen one.
 
+The tooltip surface
+-------------------
+A tooltip is the one thing in this panel that no panel-level capture can show: Qt paints it in a
+private top level (``QTipLabel``) that is not inside ``tab.grab()``, exactly like a combo's list.
+The claim ``--tooltips`` makes is therefore about the label, and it is a different claim from the
+one ``widget.toolTip()`` supports.  ``toolTip()`` is the string the panel *handed* Qt; the label
+carries the string Qt *rendered*, laid out into a rectangle of a measured width and height.  A
+ceiling written in characters -- ``params.HINT_LIMIT`` -- is only worth what a picture of it is
+worth, and a picture only exists once the label has been painted, so this pass asks Qt to show
+each tooltip through ``QToolTip.showText`` at the control's own corner, waits for the label, reads
+its text, its pixel size and its font metrics, and grabs it.
+
+Painting it needs no screen, and the pass measures that rather than assuming it.  Qt asks for the
+tooltip's ``Show`` on a top level of its own; the net installed by ``install_never_map`` arms it
+with ``WA_DontShowOnScreen`` during that request, and a witness filter installed afterwards -- Qt
+walks filters in reverse order, so it runs first -- records what the platform window said *before*
+the arming.  Measured on this desktop for an 805x32 label: one ``Show`` request, the platform window
+present and saying ``isVisible() False`` / ``Visibility.Hidden``, one net trip, and afterwards the
+label has no platform window at all while ``grab()`` returns its painted pixels.  So each entry
+records ``mapped``, ``has_handle``, ``show_requests``, ``mapped_before_net`` and, from
+``QGuiApplication.topLevelWindows()``, ``windows_visible_at_grab`` -- the window system's own count
+of visible windows while the label was live.  ``label_visible`` comes back false for the same
+reason and is not a problem: ``grab()`` renders the widget tree whether or not anything is mapped,
+which is what ``full_w<N>.png`` has always relied on.  The trips are counted, not hidden:
+``--popups`` already costs two on main, and ``never_map_caught_added`` says what this pass cost.
+
+The two plugins answer the same question by different routes, and ``platform_name`` in the manifest
+is what tells a reader which story they are reading.  Under ``windows`` the tooltip posts one
+``Show`` per label, on a ``QRollEffect`` top level, and the net catches exactly that (native:
+``never_map_caught_added`` 6 for the six default rows, ``net_trips_per_tip`` 1.0).  Under
+``offscreen`` -- which is what a tier case gets, and what an empty font database makes worthless for
+text metrics while leaving it fine for the no-map claim -- no ``Show`` is posted at all (0 added,
+0 requests), the label does keep a platform window, and that window is the armed one:
+``armed_dont_show_on_screen`` true, ``isVisible()`` false, ``screen()`` nameless.  Nothing maps on
+either route; only the evidence differs, which is why the pass publishes the witnesses instead of a
+single verdict word.
+
+Two verdicts come back from the tooltip pass, because two different things can be wrong:
+``captured`` is about this mode (every target produced a label, every label produced ink in its PNG,
+nothing cut by its own bounds and nothing mapped) and ``within_limit`` is about the panel (the string
+Qt painted fits under ``params.HINT_LIMIT``).  A manifest reading ``captured: true`` with
+``within_limit: false`` is the instrument working and reporting a breach, which is what it was
+written for.
+
 Usage
 -----
     py -3.11 tools/arp_ui_shot.py --out cache/arp_ui_fix/shots_before ^
         --widths 300,360,420 --height 780 --full --rows
 
     py -3.11 tools/arp_ui_shot.py --out cache/arp_ui_fix/shots_after ^
-        --widths 300,360,420 --height 780 --full --rows --popups
+        --widths 300,360,420 --height 780 --full --rows --popups --tooltips
 
-The second line is what a restyle run looks like: identical switches plus the combo lists,
-so the two manifests differ only by what the layout did.
+The second line is what a restyle run looks like: identical switches plus the combo lists and the
+painted tooltips, so the two manifests differ only by what the panel did.
 
 A probe script of your own
 -------------------------
@@ -76,6 +123,11 @@ takes work away from whoever is sitting there.  Three lines from this module cov
 depend on remembering to park: it catches a show request on any unmapped-yet top level, arms
 ``WA_DontShowOnScreen`` there and then, and counts the catch.  ``--allow-map`` turns the net off
 in this tool for the rare session that genuinely wants a live window to look at.
+
+A script that hands its net to somebody else's ``QApplication`` -- a test hosting this harness
+inside a tier, where the app is process-wide -- has to take it back off when it is done, because
+a filter left on keeps arming every later suite's windows.  ``uninstall_never_map(app)`` is the
+symmetric half: it removes the filter and returns the catch count.
 
 Nothing under ``atreeviewer/`` is written to.  The panel is built with
 ``controller=None``, the documented "no session yet" state, which needs no GPU.
@@ -116,6 +168,25 @@ PUMP_SHOW = 14
 PUMP_SETTLE = 3
 PUMP_ADJUST = 4
 PUMP_POPUP = 8
+#: File prefix of the tooltip pass, whose one PNG per row is ``tip_<row>.png``.
+TIP_PREFIX = "tip_"
+#: Qt's tooltip label class.  Private, so the live one is found by walking ``allWidgets()`` for
+#: this name rather than by an import that would break on the next PySide6 patch release.
+TIP_CLASS = "QTipLabel"
+#: Turns ``QToolTip.showText`` needs before the label exists and has been laid out, and turns
+#: spent dismissing the previous one so a measurement never reads a stale label back.
+PUMP_TIP_SHOW = 8
+PUMP_TIP_HIDE = 3
+#: The synthetic hover point inside the control: near its left edge, near its bottom, which is
+#: where Qt itself would drop the label, so the anchor is not an invention of this pass.
+TIP_ANCHOR_X = 4
+TIP_ANCHOR_Y = 2
+#: How far a sampled pixel must sit from the label's own corner colour to count as ink.  A glyph
+#: is far darker (or far lighter) than this against either theme; an unpainted label is nowhere.
+TIP_INK_DELTA = 48
+#: Samples per axis when a grab is scanned for ink -- a tooltip strip is short, and a grid this
+#: coarse still crosses every glyph in an 80-character line.
+TIP_INK_GRID = 96
 #: Global offset from the parked screen's origin.  A left-hand secondary has a negative x, and
 #: a window at exactly that origin loses its title bar off the top on some drivers, so the
 #: capture is dropped in by a margin instead of sitting flush on the corner.
@@ -139,6 +210,30 @@ def parse_widths(text):
         else:
             print("SKIP ignored absurd width %d" % value)
     return out or [360]
+
+
+def parse_rows(text):
+    """``"shadow.mode, light.dir"`` -> ``["shadow.mode", "light.dir"]``, order kept.
+
+    Row keys carry dots, so a comma list needs no more than a split; blanks are dropped because a
+    trailing comma in a shell is easier to type than it is to notice.
+    """
+    out = []
+    for chunk in str(text).replace(";", ",").split(","):
+        chunk = chunk.strip()
+        if chunk and chunk not in out:
+            out.append(chunk)
+    return out
+
+
+def tip_rows_default():
+    """The kinds the tooltip pass covers when no rows are named: one per control shape.
+
+    Asked of the panel rather than written as six keys, because which row is "the first float" is a
+    property of the table -- naming keys here would quietly keep shooting the same six after the
+    panel gains a shape, and the point of the default set is that every shape is on file.
+    """
+    return [kind for kind, _tag in KIND_TAGS]
 
 
 def pyside_version():
@@ -243,8 +338,17 @@ def install_never_map(app):
     Call it directly after creating the ``QApplication``, before building any widget.  It lives
     in ``tools/`` rather than in the package on purpose: the shipped app must keep mapping its
     own windows, only measurement processes are not allowed to.
+
+    Idempotent, because the ``QApplication`` is process-wide: a second call returns the net that is
+    already on.  That is not a convenience -- Qt keeps only a raw pointer to an installed filter, so
+    a second guard replacing the attribute that owns the first would leave a collected receiver
+    behind and crash the next ``show()`` instead of protecting it.
     """
     from PySide6 import QtCore, QtWidgets
+
+    existing = getattr(app, "_arp_never_map_guard", None)
+    if existing is not None:
+        return existing
 
     class _Guard(QtCore.QObject):
         def __init__(self):
@@ -273,6 +377,159 @@ def install_never_map(app):
     return guard
 
 
+def uninstall_never_map(app):
+    """Take the never-map net off ``app`` and return how many windows it had caught (0 if none).
+
+    A tool process is about to exit, so it never needs this.  Anything that hosts the harness
+    inside a longer-lived process does: the filter sits on the shared ``QApplication`` and keeps
+    arming ``WA_DontShowOnScreen`` on every top level that follows, which is correct for a
+    measurement run and wrong as a gift to whoever runs next.  Removing it is also what makes the
+    catch count readable -- a fresh net counts this run's windows and nobody else's.
+    """
+    guard = getattr(app, "_arp_never_map_guard", None)
+    if guard is None:
+        return 0
+    caught = int(getattr(guard, "caught", 0))
+    try:
+        app.removeEventFilter(guard)
+    except RuntimeError:
+        pass
+    try:
+        del app._arp_never_map_guard
+    except AttributeError:
+        pass
+    return caught
+
+
+def find_tip_label(app, wanted=None):
+    """The live ``QTipLabel`` of this process, or ``None``; optionally the one saying ``wanted``.
+
+    ``QTipLabel`` is private, so there is nothing to import: it is found by walking the
+    application's widget list for that class name.  Visibility cannot be the filter, because the net
+    arms the label *during* its ``Show`` request, which leaves ``isVisible()`` false -- measured on
+    this desktop as ``isVisible() False``, ``windowHandle() None``, and a ``grab()`` of 805x32
+    carrying the sentence.  So the walk keys on the class name and the text, prefers a label that
+    reports itself visible only as a tie-break, and the caller reads the geometry off the label it
+    got.
+    """
+    from PySide6 import QtWidgets
+
+    if app is None:
+        return None
+    found = []
+    for widget in app.allWidgets():
+        try:
+            if widget.metaObject().className() != TIP_CLASS:
+                continue
+            if not str(widget.text() or ""):
+                continue
+        except RuntimeError:
+            continue
+        found.append(widget)
+    if wanted is not None:
+        exact = [w for w in found if str(w.text()) == str(wanted)]
+        if exact:
+            found = exact
+    try:
+        visible = [w for w in found if w.isVisible()]
+    except RuntimeError:
+        visible = []
+    for pool in (visible, found):
+        if pool:
+            return pool[-1]
+    return None
+
+
+def mapped_toplevel_windows(app):
+    """``(total, visible, hidden)`` platform windows this process has, straight off the windowing system.
+
+    The measurement that answers "did painting a tooltip put a window on a screen?" without trusting
+    any widget's opinion of itself: ``topLevelWindows()`` is the list the platform layer holds, and a
+    window that is on a monitor reports ``isVisible()`` true there.  A guarded capture run has to
+    return ``visible == 0`` while it paints.
+    """
+    from PySide6 import QtGui
+
+    try:
+        listed = list(QtGui.QGuiApplication.topLevelWindows())
+    except Exception:
+        return (None, None, None)
+    visible = 0
+    for window in listed:
+        try:
+            if bool(window.isVisible()):
+                visible += 1
+        except RuntimeError:
+            continue
+    return (len(listed), visible, len(listed) - visible)
+
+
+def install_show_witness(app):
+    """Watch every ``Show`` request and record what the platform window looked like at that instant.
+
+    The never-map net is a claim about a moment -- it arms a window during its ``Show`` request --
+    so the question a reviewer asks, "was it already mapped before that?", can only be answered by a
+    filter that runs *before* the net.  Qt walks installed filters in reverse installation order, so
+    installing this one after ``install_never_map`` puts it first.  Nothing is changed here: each
+    request gets its class, whether a platform window existed, and whether that window said it was
+    visible.
+    """
+    from PySide6 import QtCore, QtWidgets
+
+    class _Witness(QtCore.QObject):
+        def __init__(self):
+            super().__init__()
+            self.rows = []
+
+        def eventFilter(self, obj, event):
+            if event.type() != QtCore.QEvent.Show:
+                return False
+            try:
+                if not isinstance(obj, QtWidgets.QWidget) or not obj.isWindow():
+                    return False
+                handle = obj.windowHandle()
+                self.rows.append({
+                    "class": str(obj.metaObject().className()),
+                    "has_handle": handle is not None,
+                    "mapped": bool(handle.isVisible()) if handle is not None else False,
+                    "visibility": str(handle.visibility()) if handle is not None else None,
+                })
+            except RuntimeError:
+                return False
+            return False
+
+    witness = _Witness()
+    app.installEventFilter(witness)
+    app._arp_show_witness = witness
+    return witness
+
+
+def uninstall_show_witness(app):
+    """Take the witness off ``app`` and return the rows it recorded; symmetric with its installer."""
+    witness = getattr(app, "_arp_show_witness", None)
+    if witness is None:
+        return []
+    rows = list(witness.rows)
+    try:
+        app.removeEventFilter(witness)
+    except RuntimeError:
+        pass
+    try:
+        del app._arp_show_witness
+    except AttributeError:
+        pass
+    return rows
+
+
+def tip_slug(key):
+    """A row key as a file stem: ``shadow.mode`` -> ``shadow_mode``.
+
+    Row keys carry dots, and a dotted name inside a file name is a second extension that image
+    viewers, ``git status`` and every shell glob in the fleet read as something else.
+    """
+    return "".join(ch if ch.isalnum() else "_" for ch in str(key)).strip("_") or "row"
+
+
 class Harness(object):
     """One process, one QApplication, the same panel at several widths."""
 
@@ -285,6 +542,8 @@ class Harness(object):
         self.screen_note = None
         #: Application event filter that refuses to map anything; None with --allow-map.
         self.guard = None
+        #: The ``Show``-request log of the witness filter, live during a tooltip pass only.
+        self.tip_shows = []
         self.files = []
         self.app = None
         self.qss = ""
@@ -297,12 +556,26 @@ class Harness(object):
         """Force the platform plugin, put the repo on ``sys.path``, then import Qt.
 
         The variable has to be written before ``QApplication`` exists: after that Qt has
-        already chosen its plugin and the assignment is decoration.
+        already chosen its plugin and the assignment is decoration.  Decoration with a cost,
+        though -- a tier run hosts this harness inside an app the runner already fixed to
+        ``offscreen``, and overwriting the variable there leaves ``windows`` behind for every
+        later suite's first ``QApplication``, which is the exact disaster contract 10.114 writes
+        the runner's hard write to prevent.  So the write happens only when this process has no
+        app yet, which is the only case where it can still choose a plugin, and the manifest
+        records which case ran.
         """
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         if root not in sys.path:
             sys.path.insert(0, root)
-        os.environ["QT_QPA_PLATFORM"] = self.args.platform
+        self.platform_applied = True
+        try:
+            preexisting = self._app_instance()
+        except Exception:
+            preexisting = None
+        if preexisting is None:
+            os.environ["QT_QPA_PLATFORM"] = self.args.platform
+        else:
+            self.platform_applied = False
         from PySide6 import QtCore, QtGui, QtWidgets
         from PySide6.QtCore import Qt
         from atreeviewer.ui import advanced_render as ar_module
@@ -317,6 +590,18 @@ class Harness(object):
         self.row_object_name = ar_module.row_object_name
         self.row_label_w = int(getattr(ar_module, "ROW_LABEL_W", 0))
 
+    def _app_instance(self):
+        """The application this process already has, or ``None``.
+
+        Asking costs nothing: loading the binding does not pick a platform plugin, constructing
+        the application does, so this is safe to call before ``QT_QPA_PLATFORM`` is written.
+        """
+        try:
+            from PySide6 import QtWidgets
+        except Exception:
+            return None
+        return QtWidgets.QApplication.instance()
+
     def _start_app(self):
         """The shipped boot sequence: application, then sheet, then palette."""
         self.app = self.QtWidgets.QApplication.instance() or self.QtWidgets.QApplication([])
@@ -330,6 +615,24 @@ class Harness(object):
         # font-family and font-size, which is what every width number below depends on.
         self.qss = self.theme.apply_theme(self.app)
         self.palette = self.theme.apply_palette(self.app)
+
+    def release(self):
+        """Dismiss any tooltip this process opened and take the net off the shared app.
+
+        A tool process exits straight after its manifest, so this is a formality there.  A test
+        that hosts the harness inside a tier needs it: without it the net stays on the application
+        and arms every later suite's windows, and a live ``QTipLabel`` stays in the widget list
+        where the next suite's ``find_tip_label`` would find it.
+        """
+        try:
+            self.QtWidgets.QToolTip.hideText()
+        except Exception:
+            pass
+        if self.app is None:
+            return None
+        uninstall_show_witness(self.app)
+        self.tip_shows = []
+        return uninstall_never_map(self.app)
 
     # ------------------------------------------------------------ plumbing
     def skip(self, what, exc=None):
@@ -616,7 +919,8 @@ class Harness(object):
         }
 
     # ------------------------------------------------------------ captures
-    def shoot_width(self, width, height, want_full, want_rows, want_popups, middle_width):
+    def shoot_width(self, width, height, want_full, want_rows, want_popups, middle_width,
+                    want_tooltips=False, tip_rows=()):
         """One panel at one width: the visible view, the whole body, and the numbers."""
         run = {"width": int(width), "height": int(height), "images": {}, "rows": {}}
         tab = None
@@ -651,6 +955,11 @@ class Harness(object):
                 # combo popup sizes itself to its combo, so a later pass would shoot a list at
                 # the row's natural width instead of the 441 px the panel actually hands it.
                 run["images"].update(self.shoot_popups(tab, width))
+            if want_tooltips and int(width) == int(middle_width):
+                # Same reason as the popups, and the same before-and-after: the tooltip label is
+                # anchored to a control's corner, so it has to be measured while the row still
+                # has the width the panel gave it, not the width adjustSize() would choose.
+                run["tooltips"] = self.shoot_tooltips(tab, width, list(tip_rows or ()))
             if want_rows and int(width) == int(middle_width):
                 run["images"].update(self.shoot_rows(tab, width))
             if want_full:
@@ -663,6 +972,12 @@ class Harness(object):
             run["error"] = "%s: %s" % (type(exc).__name__, exc)
             return run, {}
         finally:
+            # A pass that died halfway would leave Qt's label on the widget list, where the next
+            # suite -- or the next width -- would read it as its own answer.
+            try:
+                self.QtWidgets.QToolTip.hideText()
+            except Exception:
+                pass
             if tab is not None:
                 try:
                     tab.hide()
@@ -849,6 +1164,344 @@ class Harness(object):
                     pass
         return out
 
+    # ------------------------------------------------------------ tooltips
+    def tip_limits(self):
+        """The two ceilings a painted tooltip is judged against, read from the code that applies them.
+
+        ``params.HINT_LIMIT`` is the rule the contract quotes; ``arp_strings.TIP_LIMIT`` is the
+        default the sentence builder trims to.  They are the same 80 today and they are recorded
+        separately on purpose: a run that shows one moving while the other sits still is a run
+        where the ceiling stopped meaning one thing.
+        """
+        out = {}
+        try:
+            out["params.HINT_LIMIT"] = int(self.advanced_render.arp_params().HINT_LIMIT)
+        except Exception as exc:
+            self.skip("params.HINT_LIMIT", exc)
+        try:
+            from atreeviewer.ui import arp_strings
+            out["arp_strings.TIP_LIMIT"] = int(arp_strings.TIP_LIMIT)
+        except Exception as exc:
+            self.skip("arp_strings.TIP_LIMIT", exc)
+        return out
+
+    def tip_targets(self, tab, wanted):
+        """The rows the tooltip pass photographs: the names given, else one row of each kind.
+
+        The default is the representative set the row close-ups already use, because a tooltip is a
+        property of a control shape as much as of a parameter: a bool row, a float row, a count
+        combo, a mode combo, a colour row and a direction row cover every way this panel can put a
+        sentence in front of Qt.
+        """
+        rows = getattr(tab, "_rows", None) or {}
+        order = getattr(tab, "_order", None) or list(rows.keys())
+        picked = []
+        if wanted:
+            for name in wanted:
+                row = rows.get(name)
+                if row is None:
+                    # The object name is the other handle a reviewer has on a row.
+                    for key in order:
+                        candidate = rows.get(key)
+                        host = getattr(candidate, "host", None) if candidate is not None else None
+                        if host is not None and str(host.objectName()) == name:
+                            row = candidate
+                            break
+                if row is None:
+                    self.skip("no panel row named '%s' for the tooltip pass" % name)
+                    continue
+                picked.append(row)
+            return picked
+        taken = set()
+        for kind, _tag in KIND_TAGS:
+            for key in order:
+                row = rows.get(key)
+                if row is None or id(row) in taken:
+                    continue
+                if str(getattr(getattr(row, "spec", None), "kind", "") or "") != kind:
+                    continue
+                taken.add(id(row))
+                picked.append(row)
+                break
+            else:
+                self.skip("no row of kind '%s' for the tooltip pass" % kind)
+        return picked
+
+    def tip_texts(self, host):
+        """Every distinct tooltip the row's widgets hand Qt, longest first.
+
+        Longest first because the ceiling under test counts characters: the widest sentence of a
+        row is that row's worst case.  The others -- the reset button's promise, an axis field's
+        prefix -- are built from the same base and are recorded as a count, not as separate PNGs.
+        """
+        out = []
+        seen = set()
+        if host is None:
+            return out
+        try:
+            widgets = [host] + list(host.findChildren(self.QtWidgets.QWidget))
+        except Exception as exc:
+            self.skip("the controls of row '%s'" % host.objectName(), exc)
+            return out
+        for widget in widgets:
+            try:
+                text = str(widget.toolTip() or "")
+            except Exception:
+                continue
+            if not text or text in seen:
+                continue
+            seen.add(text)
+            out.append((widget, text))
+        out.sort(key=lambda pair: (-len(pair[1]), pair[1]))
+        return out
+
+    def paint_tip(self, widget, text):
+        """Ask Qt to paint ``text`` as ``widget``'s tooltip; return ``(label or None, show rows)``.
+
+        ``QToolTip.showText`` is the door Qt's own hover timer calls, so what arrives is the real
+        label: same class, same sheet, same metrics a user reads.  No mouse is moved and no window
+        is asked for -- the net from ``install_never_map`` arms whatever top level the tooltip
+        machinery tries to show, which is why the caller may still read ``mapped`` back as false.
+        The second half of the return value is what that arming cost: one row per ``Show`` request
+        the witness saw during this call, each carrying whether a platform window already reported
+        itself visible when the request arrived.
+        """
+        try:
+            self.QtWidgets.QToolTip.hideText()
+        except Exception as exc:
+            self.skip("dismiss the previous tooltip", exc)
+        self.pump(PUMP_TIP_HIDE)
+        if widget is None or not text:
+            return None, []
+        mark = len(self.tip_shows)
+        where = widget.mapToGlobal(self.QtCore.QPoint(
+            TIP_ANCHOR_X, max(1, int(widget.height()) - TIP_ANCHOR_Y)))
+        self.QtWidgets.QToolTip.showText(where, text, widget)
+        label = None
+        for _ in range(max(1, PUMP_TIP_SHOW // 2)):
+            self.app.processEvents()
+            self.app.processEvents()
+            label = find_tip_label(self.app, text)
+            if label is not None:
+                break
+        return label, list(self.tip_shows[mark:])
+
+    def tip_ink(self, path):
+        """What is actually in a saved tooltip PNG: how much of it is not its own background.
+
+        A file name is not evidence.  The claim a tooltip shot has to support is "these are painted
+        glyphs", so the bytes on disk are re-read and sampled here: a label Qt never painted is one
+        flat colour, a label with a sentence in it has ink spread across every column.
+        """
+        try:
+            image = self.QtGui.QImage(path)
+        except Exception as exc:
+            self.skip("re-read %s for ink" % os.path.basename(path), exc)
+            return {"sampled": 0, "ink_samples": 0, "ink_fraction": 0.0, "colours": 0,
+                    "blank": True}
+        width = int(image.width())
+        height = int(image.height())
+        if width < 2 or height < 2 or image.isNull():
+            return {"sampled": 0, "ink_samples": 0, "ink_fraction": 0.0, "colours": 0,
+                    "blank": True}
+        image = image.convertToFormat(self.QtGui.QImage.Format.Format_ARGB32)
+        base = int(image.pixel(1, height // 2))
+        step_x = max(1, width // TIP_INK_GRID)
+        step_y = max(1, height // TIP_INK_GRID)
+        sampled = 0
+        ink = 0
+        colours = set()
+        for y in range(0, height, step_y):
+            for x in range(0, width, step_x):
+                value = int(image.pixel(x, y))
+                red = (value >> 16) & 0xFF
+                green = (value >> 8) & 0xFF
+                blue = value & 0xFF
+                sampled += 1
+                colours.add((red >> 3, green >> 3, blue >> 3))
+                delta = max(abs(red - ((base >> 16) & 0xFF)),
+                            abs(green - ((base >> 8) & 0xFF)),
+                            abs(blue - (base & 0xFF)))
+                if delta > TIP_INK_DELTA:
+                    ink += 1
+        fraction = (float(ink) / sampled) if sampled else 0.0
+        return {"sampled": sampled, "ink_samples": ink, "ink_fraction": round(fraction, 4),
+                "colours": len(colours), "blank": bool(ink == 0)}
+
+    def shoot_tooltips(self, tab, width, wanted):
+        """--tooltips: a PNG of the label Qt paints for each selected row, plus its measurements.
+
+        Per row the manifest gets the string Qt rendered (not the one the panel handed it), how
+        many characters that string is, the label's pixel size, and whether the label mapped on any
+        screen.  ``widget.toolTip()`` alone would not be a screenshot: it is the input to the
+        painter, and a ceiling that only holds in the input is a ceiling nobody has seen.
+        """
+        limits = self.tip_limits()
+        limit = limits.get("params.HINT_LIMIT")
+        # Installed after the net, which Qt walks in reverse, so this one runs first and records
+        # the window as it stood when the request arrived rather than after it was armed.
+        witness = install_show_witness(self.app)
+        self.tip_shows = witness.rows
+        caught = lambda: (int(self.guard.caught) if self.guard is not None else None)
+        before = caught()
+        block = {
+            "limits": limits,
+            "rows": [],
+            "images": {},
+            "targets": 0,
+            "painted": 0,
+            "unpainted": 0,
+            "over_limit": 0,
+            "cut_off": 0,
+            "blank": 0,
+            "mapped": 0,
+            "show_requests": 0,
+            "mapped_before_net": 0,
+            "windows_seen": None,
+            "windows_visible": None,
+            "net_installed": self.guard is not None,
+            "longest": None,
+            "never_map_caught_before": before,
+        }
+        targets = self.tip_targets(tab, wanted or [])
+        block["targets"] = len(targets)
+        for row in targets:
+            host = getattr(row, "host", None)
+            key = str(getattr(row, "name", "") or (host.objectName() if host else "") or "")
+            kind = str(getattr(getattr(row, "spec", None), "kind", "") or "")
+            texts = self.tip_texts(host)
+            if not texts:
+                self.skip("row '%s' hands Qt no tooltip to paint" % key)
+                continue
+            widget, handed = texts[0]
+            name = TIP_PREFIX + tip_slug(key) + ".png"
+            entry = {"key": key, "kind": kind, "file": name,
+                     "handed": handed, "handed_chars": len(handed),
+                     "distinct_tips_in_row": len(texts),
+                     "control": str(widget.metaObject().className())}
+            label, shows = self.paint_tip(widget, handed)
+            entry["guard_caught_at"] = caught()
+            entry["show_requests"] = len(shows)
+            entry["mapped_before_net"] = sum(1 for row_ in shows if row_["mapped"])
+            entry["show_classes"] = sorted(set(row_["class"] for row_ in shows))
+            block["show_requests"] += len(shows)
+            block["mapped_before_net"] += entry["mapped_before_net"]
+            if label is None:
+                # An honest miss.  Nothing here degrades to reading ``widget.toolTip()`` back as if
+                # it had been painted -- the point of the pass is the pixels, so a row whose label
+                # Qt refused to build is counted unpainted and says which of the two happened.
+                stray = find_tip_label(self.app)
+                entry["painted"] = None
+                entry["painted_chars"] = None
+                entry["label_px"] = None
+                entry["mapped"] = None
+                entry["refused"] = ("Qt built no QTipLabel for this tooltip" if stray is None
+                                    else "the live QTipLabel carries another string")
+                if stray is not None:
+                    entry["stray_label"] = str(stray.text())
+                block["unpainted"] += 1
+                block["rows"].append(entry)
+                continue
+            painted = str(label.text() or "")
+            size = label.size()
+            handle = label.windowHandle()
+            # The window count is taken while the label is live: it is the platform layer's own
+            # list, so a tooltip that had mapped anywhere would show up here as a visible window.
+            total, visible, _hidden = mapped_toplevel_windows(self.app)
+            block["windows_seen"] = total
+            block["windows_visible"] = visible
+            metrics = self.QtGui.QFontMetricsF(label.font())
+            box = metrics.boundingRect(painted)
+            try:
+                inner = int(label.contentsRect().width()) - 2 * int(label.indent())
+            except Exception:
+                inner = int(label.contentsRect().width())
+            text_width = int(round(box.width()))
+            fields = {
+                "painted": painted,
+                "painted_chars": len(painted),
+                "painted_is_handed": painted == handed,
+                "label_px": [int(size.width()), int(size.height())],
+                "label_visible": bool(label.isVisible()),
+                "label_dpr": round(float(label.devicePixelRatio()) or 1.0, 4),
+                # A label armed mid-Show has no platform window at all, which is the strongest
+                # possible answer to "did it map": there is nothing to map.  ``handle`` is kept
+                # separate from ``mapped`` so a reader can tell the two apart.
+                "has_handle": handle is not None,
+                "mapped": (bool(handle.isVisible()) if handle is not None else False),
+                "handle_screen": (str(handle.screen().name()) if handle is not None
+                                  and handle.screen() is not None else None),
+                "armed_dont_show_on_screen": bool(
+                    label.testAttribute(self.QtCore.Qt.WA_DontShowOnScreen)),
+                "windows_visible_at_grab": visible,
+                "text_px": [text_width, int(round(box.height()))],
+                "inner_px": max(0, inner),
+                "word_wrap": bool(label.wordWrap()),
+                "text_cut": bool(label.wordWrap() is False and text_width > inner + 1),
+                "over_limit": bool(limit is not None and len(painted) > int(limit)),
+                "label_wider_than_text": bool(size.width() >= text_width),
+            }
+            entry.update(fields)
+            info = self.shoot(label, name, key=key, kind=kind, at_width=int(width),
+                              note="painted tooltip label of row '%s' (%s)" % (key, kind),
+                              **fields)
+            entry["guard_caught_at"] = caught()
+            if info is None:
+                entry["refused"] = "the label grab or the PNG write failed"
+                block["unpainted"] += 1
+                block["rows"].append(entry)
+                continue
+            ink = self.tip_ink(info["file"])
+            info.update(ink)
+            entry.update(ink)
+            entry["saved_px"] = info["saved_px"]
+            entry["grabbed_px"] = info["grabbed_px"]
+            block["images"][name] = info
+            block["rows"].append(entry)
+            block["painted"] += 1
+            block["over_limit"] += 1 if fields["over_limit"] else 0
+            block["cut_off"] += 1 if fields["text_cut"] else 0
+            block["blank"] += 1 if ink["blank"] else 0
+            block["mapped"] += 1 if fields["mapped"] else 0
+            best = block["longest"]
+            if best is None or entry["painted_chars"] > best["painted_chars"]:
+                block["longest"] = {"key": key, "painted_chars": entry["painted_chars"],
+                                    "label_px": fields["label_px"], "painted": painted}
+        after = caught()
+        block["never_map_caught_after"] = after
+        block["never_map_caught_added"] = (after - before) if (after is not None
+                                                               and before is not None) else None
+        block["net_trips_per_tip"] = (
+            round(float(block["never_map_caught_added"]) / block["painted"], 3)
+            if (block["never_map_caught_added"] is not None and block["painted"]) else None)
+        try:
+            self.QtWidgets.QToolTip.hideText()
+        except Exception:
+            pass
+        self.pump(PUMP_TIP_HIDE)
+        uninstall_show_witness(self.app)
+        self.tip_shows = []
+        # Two verdicts, because two things can go wrong.  ``captured`` is about this mode: every
+        # target got a label, every label got ink, nothing mapped and nothing was cut by its own
+        # bounds.  ``within_limit`` is about the panel: the painted string respects the ceiling.
+        # A run that is ``captured: true, within_limit: false`` is the instrument working and
+        # reporting a breach, which is exactly what it is here to do.
+        block["captured"] = bool(block["painted"] and block["targets"]
+                                 and block["painted"] == block["targets"]
+                                 and not block["unpainted"] and not block["cut_off"]
+                                 and not block["blank"] and not block["mapped"]
+                                 and not block["mapped_before_net"])
+        block["within_limit"] = bool(block["painted"]
+                                     and not block["over_limit"]
+                                     and (limit is None or limit > 0))
+        block["pass"] = bool(block["captured"] and block["within_limit"])
+        if block["mapped"]:
+            self.skip("REFUSED: %d tooltip label(s) mapped on a screen" % block["mapped"])
+        if block["mapped_before_net"]:
+            self.skip("REFUSED: %d tooltip window(s) were already mapped when Show arrived"
+                      % block["mapped_before_net"])
+        return block
+
     # ------------------------------------------------------------ report
     def environment(self, width, height):
         """DPR, screens and the font a real label resolves to.
@@ -919,32 +1572,52 @@ class Harness(object):
             return 2
         widths = parse_widths(self.args.widths)
         middle_width = sorted(widths)[len(sorted(widths)) // 2]
+        tip_rows = parse_rows(getattr(self.args, "tip_rows", "") or "")
+        want_tooltips = bool(getattr(self.args, "tooltips", False)) or bool(tip_rows)
         print("out     : %s" % self.args.out)
         print("platform: %s | widths: %s | height: %d | full=%s rows=%s popups=%s raw_dpr=%s" % (
             self.args.platform, ",".join(str(w) for w in widths), self.args.height,
             self.args.full, self.args.rows, self.args.popups, self.args.raw_dpr))
+        print("tooltips: %s%s | plugin written to the environment: %s" % (
+            want_tooltips, (" rows=" + ",".join(tip_rows)) if tip_rows else "",
+            self.platform_applied))
         print("theme   : qss %d bytes, palette %s" % (
             len(self.qss or ""), self.palette is not None))
 
         runs = []
         for width in widths:
             run, _shots = self.shoot_width(width, self.args.height, self.args.full,
-                                           self.args.rows, self.args.popups, middle_width)
+                                           self.args.rows, self.args.popups, middle_width,
+                                           want_tooltips, tip_rows)
             runs.append(run)
         env = self.environment(widths[0], self.args.height)
         closeups = {}
+        tooltips = {}
         for run in runs:
+            if run.get("tooltips"):
+                tooltips = run["tooltips"]
             images = run.get("images") or {}
             for name in [k for k in images if k.startswith(("row_", "popup_"))]:
                 if images[name]:
                     closeups[name] = images[name]
                 images.pop(name)
+        # The tip PNGs live in their own block, because what they carry is a text measurement as
+        # much as an image: a reviewer judging the ceiling reads rows[], not the panel run.
+        for run in runs:
+            if not run.get("tooltips"):
+                continue
+            run["tooltips"] = dict(run["tooltips"])
+            run["tooltips"].pop("images", None)
 
         manifest = {
             "tool": "tools/arp_ui_shot.py",
-            "schema": 1,
+            "schema": 2,
             "argv": self.argv,
             "platform": self.args.platform,
+            # Whether this harness's ``--platform`` write is what the process ended up with: an
+            # app that already existed keeps its own plugin, and a run must not read its numbers
+            # as native ones when they came off the plugin the runner chose.
+            "platform_applied": bool(self.platform_applied),
             "python": sys.version.split()[0],
             "qt": str(self.QtCore.qVersion()),
             "pyside": pyside_version(),
@@ -982,6 +1655,7 @@ class Harness(object):
                 "fits_viewport_all": (r.get("overflow") or {}).get("fits_viewport_all"),
             } for r in runs],
             "row_closeups": closeups,
+            "tooltips": tooltips,
             "warnings": self.skips,
             "files": self.files,
         }
@@ -1026,11 +1700,45 @@ class Harness(object):
                 print("        body %s, requested minimum width %d, viewport %d" % (
                     body.get("size"), body.get("requested_minimum_width", 0),
                     over["viewport_width"]))
+        self.report_tooltips(manifest.get("tooltips") or {})
         print("")
         print("images  : %d | warnings: %d" % (len(manifest["files"]),
                                                len(manifest["warnings"])))
         for warning in manifest["warnings"]:
             print("  %s" % warning)
+
+    def report_tooltips(self, block):
+        """The tooltip table: what Qt painted, how long it is, and where the pixels went."""
+        if not block:
+            return
+        limits = block.get("limits") or {}
+        print("")
+        print("painted tooltips (ceiling %s / %s; label px is logical)" % (
+            limits.get("params.HINT_LIMIT", "?"), limits.get("arp_strings.TIP_LIMIT", "?")))
+        print("  net trips %s -> %s (%d added by this pass) | painted %d/%d | unpainted %d"
+              " | mapped %d | mapped before net %d | Show requests %d"
+              " | windows visible at grab %s | over ceiling %d | cut off %d | blank %d" % (
+                  block.get("never_map_caught_before"), block.get("never_map_caught_after"),
+                  block.get("never_map_caught_added") or 0, block.get("painted", 0),
+                  block.get("targets", 0), block.get("unpainted", 0), block.get("mapped", 0),
+                  block.get("mapped_before_net", 0), block.get("show_requests", 0),
+                  block.get("windows_visible"), block.get("over_limit", 0),
+                  block.get("cut_off", 0), block.get("blank", 0)))
+        for entry in block.get("rows") or []:
+            print("  %-22s %-9s chars %3d label %6s text %6s ink %5.1f%% shows %d mapped %s %s" % (
+                entry.get("key", "-"), entry.get("kind", "-"),
+                entry.get("painted_chars") if entry.get("painted_chars") is not None else -1,
+                entry.get("label_px"), entry.get("text_px"),
+                100.0 * float(entry.get("ink_fraction") or 0.0),
+                entry.get("show_requests", 0), entry.get("mapped"),
+                entry.get("refused") or ("OVER CEILING" if entry.get("over_limit") else "")))
+        longest = block.get("longest") or {}
+        if longest:
+            print("        longest painted: %s, %d chars, label %s" % (
+                longest.get("key"), longest.get("painted_chars", 0), longest.get("label_px")))
+        print("        captured %s | within ceiling %s | verdict %s" % (
+            block.get("captured"), block.get("within_limit"),
+            "pass" if block.get("pass") else "FAIL"))
 
     @staticmethod
     def _size(value):
@@ -1055,10 +1763,19 @@ def build_parser():
     parser.add_argument("--popups", action="store_true",
                         help="also grab the open list of one count and one mode combo "
                              "(a combo popup is its own top level and never appears in a tab grab)")
+    parser.add_argument("--tooltips", action="store_true",
+                        help="also grab the label Qt paints for a tooltip as tip_<row>.png, one row "
+                             "of each shape (%s), with the painted string, its length, the label's "
+                             "pixels and whether it mapped" % ", ".join(tip_rows_default()))
+    parser.add_argument("--tip-rows", default="", dest="tip_rows",
+                        help="comma separated row keys (or row object names) for --tooltips; "
+                             "implies the pass, and everything else keeps the default one-per-shape set")
     parser.add_argument("--allow-map", action="store_true", dest="allow_map",
                     help="let capture windows actually map on screen, which rule 10.114 forbids and only a deliberate live-window session wants")
     parser.add_argument("--platform", default="windows",
-                        help="QT_QPA_PLATFORM to force (default windows)")
+                        help="QT_QPA_PLATFORM to write before Qt loads (default windows); only "
+                             "applied when this process has no QApplication yet, so a harness "
+                             "hosted inside a tier keeps that tier's plugin")
     parser.add_argument("--raw-dpr", action="store_true", dest="raw_dpr",
                         help="save device pixels instead of normalising to logical pixels")
     return parser
