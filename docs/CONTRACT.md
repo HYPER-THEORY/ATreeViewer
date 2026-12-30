@@ -9680,12 +9680,12 @@ wheel-safe 子类（override `wheelEvent` 调 `ignore()`，再落一个 `Qt.Stro
 `test_ui_docks.py` 的活树巡走都原样在跑。
 
 **门禁自查。** 本节改的是 `docs/CONTRACT.md` 与 `tests/test_arp_ui_rules.py`，一行产品代码都没
-动。仪器自己跑一遍，读数 measured on `1f95bff`：`py -3.11 tests/selftest.py --suite ui_rules
+动。仪器自己跑一遍，读数 measured on `2cd6bed`：`py -3.11 tests/selftest.py --suite ui_rules
 --budget 300 --quiet` 报 `TOTAL 56 pass, 0 fail, 0 error, 0 skip (0 blocked)`——其中本节仪器自己的
 51 例全过（TOTAL 里的另 5 项是运行的演示步），第四段账表里的 `numeric-size` 与 `wheel` 两条
 blocked 已随账表的离场记录清账，不再有 blocked（旧版本节的"TOTAL 50 pass / 2 skip (2 blocked)"
 与再早的"41 pass / 6 blocked-skip"都是账还没清时的读数）；相邻三套同过（`test_static_checks` 19、
-`test_advrender_panel` 115 含 1 跳、`test_static_rules` 74，合跑 `TOTAL 213 pass, 0 fail, 0 error,
+`test_advrender_panel` 117 含 1 跳、`test_static_rules` 74，合跑 `TOTAL 215 pass, 0 fail, 0 error,
 1 skip (0 blocked)`，旧版本节的"201 pass / 0 fail / 0 skip"与再早的"183 pass / 4 skip"都是账
 清空前的读数）。按 10.93 跑 `py tools/_rename.py --gate`：这道门禁随对外文案实时漂移，本文件不替
 它抄快照——10.100 已经写明要哪一头的数就自己读判决行，本树这一遍报"95 句离开 / 655 句到达 /
