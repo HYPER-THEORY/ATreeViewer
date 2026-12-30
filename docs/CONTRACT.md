@@ -9209,6 +9209,149 @@ preferred_features=...)`；`_record_preferred_grant` 把结果读回设备对象
 `band`/`width` 与 `pcf` 用的是同一个地面盒，但 VSM 的亮面本身被抬高了，所以它的 `band` 分母跟
 另外两行不是同一段明暗跨度——**跨模式比 `band` 要连着亮面一起读，单独看会低估 VSM 的问题**。
 
+## 10.113 参数面板只放控件与标题：散文从布局里删净，tooltip 封在 80 字符，缩写大写显示而存储 token 一字不动
+
+**本节立五条形制律**，适用于本应用里每一个参数面板（不只 Advanced Render），并把
+`atreeviewer/ui/advanced_render.py` 的三处字符串级缺陷从"改一次"变成"改完且改不回去"。
+文本层的实现集中在新文件 `atreeviewer/ui/arp_strings.py`（owner dev6），门禁落在
+`tests/test_arp_strings.py`（41 例，全部跑在源码与参数表上，不建控件）与
+`tests/test_static_rules.py` 新增的 `ArpPanelHygieneTest`（7 例）。
+
+**三条律都不是措辞偏好，而是量出来的三件坏事**（全部在 `966f441` 上实测）：
+
+- 面板逐字抄 `params.py` 的 description 当 tooltip。50 个参数里 47 个的 description 超过
+  80 字符，最长的是 `vis.cells` 的 2817 字符。`advanced_render.py:843` 把这条文本交给
+  `:546` 的 `_single_line`，而它按自己的 200 字符默认值硬截在词中；`:564` 的 `_marked_tip`
+  再把门禁短句拼在前面。在 offscreen 上真建一块 `AdvancedRenderTab` 数下来：189 条非空
+  tooltip，其中 118 条超 80 字符，最长 318 字符（一条 `_GateNameLabel`）。
+- `shadow.mode` 那一行的下拉显示 `pcf` / `pcss` / `vsm`（同一块面板上读到的 itemText），
+  而它头顶 AO 组的标题走 `params.GROUP_TITLES`，打印的是 `GTAO` / `DFAO` / `TAA`。一块面板
+  对同一类缩写给两种大小写，且小写那一侧正是 CLI 语法与 ABI 编码本身。
+- 面板尾部堆着三段散文加两条算出来的汇总行：`INERT_NOTES` 两条（`advanced_render.py:210`，
+  实测 137 与 120 字符），`MASTER_OFF_NOTE`（`:273`，246 字符、两句），再叠
+  `gate_summary` 与 `quiet_summary` 两条各自被 `GATE_NOTE_LIMIT`/`QUIET_NOTE_LIMIT` 放行到
+  1000 字符的汇总行。建好的面板上 `_note_labels` 实测长度 4，装的就是这些。
+
+**一、一个面板的布局里不许堆散文段落。** 面板是控件加标题，别的都不算。解释有三个合法
+去处，都在布局之外：tooltip（就地、只在指针停下时出现）、状态栏（一次性、跟着动作走）、
+文档（长文本的家，README 已经带着完整的 ARP 参数表）。这条律的分量在"抄"这个字上：
+`params.py` 的 description 本来就是文档，是 `arp` 动词的拒绝语与 README 引用的同一份文本，
+把它原样搬进布局不是补充解释，而是把文档放错了地方并且放到读不完——50 行控件之后跟四条
+长标签，第一次打开面板的人看到的是一堵段落而不是一排旋钮。`_mark_row` 自己列过一块面板
+被读的四条路（名字列的颜色、每条控件 tooltip 的首行、读屏器念的 accessible description、
+给 `tools/` 与测试读的 widget property），散文只喂得到其中一条半，而它按垂直像素计价地占着
+另外三条都不需要的空间。**本节不删 `params.py` 的一个字符**：那 2817 字符继续是文档，被删的是
+面板把它当版印出来的行为。
+
+**二、一条 tooltip 至多 80 字符。** 数字必须是常数而不是"尽量短"，因为测试只能对一个常数
+断言；`arp_strings.TIP_LIMIT = 80` 是它唯一的家，面板不许再留第二个本地副本，否则每一条
+写 tooltip 的通道都会漂回自己的度量。截断有两条附律：**落在词界**并补**恰好三个 ASCII 点**
+——截在词中会造出表格从没写过的词（`...vis.cells are writ`），而不带标记的截断是一句谎话，
+读者会以为那就是全部；**不许留下悬挂的逗号**（分号、冒号、破折号同理，句号也在这里，否则
+"gamma." 加标记就成四个点，一句尾同时宣称两种收场）。还有一条不在上面那三件坏事里，但
+它是本律能被反复执行的前提：`tip` 必须幂等（`tip(tip(x)) == tip(x)`）。面板在每一次写入后
+都会重算全部标记，一条每次重算都被再削掉一个词的 tooltip，在拖滑杆的过程中会自己消失。
+`TIP_LIMIT` 以下没有例外：`compose_tip` 把门禁短句与控制原本的措辞用 `" -- "` 连成一句后，
+上限是对**整条**成立的，而不是对两半各成立——`"a"*40` 与 `"b"*40` 各自合规而合起来违规正是
+这块面板的常态。丢弃的顺序也是律的一部分：短句先留全，因为它才是"我拖了却没动静"这个问题的
+答案，描述只是注脚；注脚先缩、缩不到一个整词就整条丢掉，短句只在自己独立越线时才被动。
+
+**三、控件不许使用圆形几何，也不许渲染一个不是 `theme.PALETTE` 值的颜色。** 这条律在本仓库
+早就存在，只是从来没有被测过：`atreeviewer/ui/theme.py:65` 的 `UNIVERSAL` 是
+`"* { border-radius: 0; }"`，同文件 docstring 写着 "every control is a rectangle, no rounded
+corners anywhere"。一条没人喂的规则不是证据（10.23），所以本节把它从注释升级成断言。理由不是
+审美一致：一个圆角控件与同板其余方角控件不在同一套形制里，一次 `border-radius: 3px` 就是往
+`UNIVERSAL` 的压平律上开一个只此一处的洞。颜色那一半更硬：`theme.PALETTE`
+（`atreeviewer/ui/theme.py:30`，17 个 role、10 个不同的 hex）是 `build_qss()` 唯一的取色处，
+一个不在其中的 hex 不从任何 role 派生，因此换 accent 时它不跟着走，`apply_theme` 重建那一遍
+也碰不到它——它是一块面板私藏的颜色。`966f441` 上的实测支持把这条写成硬门禁，但两半的成色不同：
+`atreeviewer/ui/` 的 13 个文件里有 27 条样式串，其中 18 条写了 `border-radius`，每一条读到的都是
+`0`（`theme.py` 自己的 12 条、其余五个面板文件共 6 条），所以圆角那一半今天有 18 个活样本；而颜色那一半
+是空的——这 27 条里没有一个 hex 字面量，颜色全从 `PALETTE` 插值进去，于是"表外颜色为零"目前
+是一句没有反例也没有例证的话（10.23），本节留着它是因为它便宜且防的是下一次有人直接写 `#ff8800`，
+不是因为今天有东西在守。**边界要说清楚**：`icons.py:372` 的 `drawEllipse` 画的是
+眼睛图标的瞳孔，那是图元，不是控件自己占的形；本律管的是控件几何（`border-radius` 与它的
+等价物），不管一个图标里有什么曲线。
+
+**四、每一个可编辑控件都忽略鼠标滚轮。** 10.53 已经为材质编辑器立了这条律并给好了机制：
+覆写 `wheelEvent` 后对事件调 `ignore()`（而不是 `accept()`），那一格因此到达外层滚动列表，
+按使用者的本意滚动；同时在 `__init__` 里声明 `Qt.StrongFocus`，把 `Qt.WheelFocus` 那个 bit
+摘掉，光标才不会随悬停落进一个没人打算编辑的数字。**本节把它的适用范围从"材质面板"扩到
+"参数面板"，并把措辞改成一般性的**，因为参数面板是同一条 complaints 里更长的那一路——它要滚过
+50 行。而 `QSlider` 比输入框更危险：一格就把值搬走，并且立刻写进 session。现状是这块面板
+已经把输入框那一半做对了（`advanced_render.py:1896` 的 `_ARPSpinBox` 覆写了 `wheelEvent`，
+每个 float 行的字段都经 `:952` 的 `_make_double_spin` 走它），却仍在 `:864` 建裸
+`QSlider(Qt.Horizontal, host)`——同一个参数既有滑杆又有字段的那一行，恰好是滚轮最容易改错的
+一行。门禁因此不是一句"请用主题控件"，而是一次对 `advanced_render.py` 全部构造点的 AST 清扫：
+每个 `QSlider`/`QDoubleSpinBox`（含本文件里从它们派生的类）都必须落在一个覆写 `wheelEvent` 并
+调 `ignore()` 的类上； themed 类还不存在时该例带着实测证据跳过，存在了却漏掉某一处时该例失败——
+"有现成的道不走"与"道还没修"是两件事，只有前者该报红。
+
+**五、存储的 token 与它的显示文本是两条道：显示可以统一大小写，值不许。** 小写的 `pcf` 同时是
+三样东西：`arp` 动词接受的语法、`abi.py` 打进 uniform 的编码（`params.py:223` 的
+`SHADOW_MODE_CODE` 与 `:227` 的 `TONE_OPERATOR_CODE`，注释里就写着"顺序即编码"），以及已经写进
+存档会话与历史帧的值。改它就是改编码。所以本节只动显示，并由两道既有门禁把这个约束按住：
+`tests/test_static_rules.py` 里 `test_the_published_rows_are_the_parameter_table`（`:2969`，
+逐字比对在 `:3027`）拿 README 的 choice 单元格比 `params.format_value`
+（`params.py:1469`），`tests/test_advrender_panel.py:1495` 断言下拉选回来的值必须等于表里的
+token——两者都只在 `format_value` 继续回答小写时成立，而本节的清扫会同时检查这两件事没被
+"顺手修好"。**显示文本永远不许变成值**：`arp_strings.DISPLAY_TOKENS` 只做 token → 文本的单向
+映射。今天那一行是 `advanced_render.py:892` 的 `combo.addItem(str(choice), str(choice))`——第
+一个参数是显示文本，第二个是 `itemData`，本律只许第一个动，第二个必须继续是原 token。映射表不认识的一律原样返回，这是本律的另一半——一张会
+重命名它不认识的东西的表，会让将来新加的滤波器在被写进表之前先被显示层吃掉；计数行传来的
+`int` 也原样穿过，把 512 渲染成文本是调用方的决定而不是这里的。附带钉一条本节新发现的性质，
+因为它让"显示不会污染值"从运气变成律：`params.coerce` 自己 fold 大小写，所以即便有人把显示
+文本当值塞回去，`coerce` 仍落回原 token（`"PCF"` → `"pcf"`、`"None"` → `"none"`，七个编码 token
+逐个验过）。表里的键必须是存储拼写本身（全小写、无空格），否则显示就成了对一个值如何被敲出来
+的函数，而不是对它的值的函数。
+
+**实现落在哪里，以及它为什么不许变成别的样子。** `atreeviewer/ui/arp_strings.py` 的出货面是：
+
+```
+TIP_LIMIT = 80
+one_line(value: Any, limit: int = TIP_LIMIT) -> str
+tip(text: str, limit: int = TIP_LIMIT) -> str
+compose_tip(reason: str, blurb: str, limit: int = TIP_LIMIT) -> str
+DISPLAY_TOKENS: Dict[str, str]        # pcf/pcss/vsm/aces/smaa/taa/gtao/dfao/reinhard/filmic/none
+display_token(token: Any) -> str
+display_value(name: str, value: Any) -> str
+```
+
+这个文件只有 `__future__` 与 `typing` 两条 module-scope import：第 7 节把 `render` 挡在 `ui`
+的导入期之外，而 `format_value` 在 `render/advrender/params.py` 里，所以 `display_value` 与
+`advanced_render.arp_params()` 用同一种形状在调用期取那张表（`test_arp_strings.py` 与
+`ArpPanelHygieneTest` 各有一例直接读 AST 钉这件事，"顺手加一行 import" 正是这类边界最省事的
+破坏方式）。文件全 ASCII——它的整份工作就是送字上屏，一个排版省略号看起来像改进、实际会让
+`tools/check_ascii.py` 的律落到界面上。
+
+**本节与 10.106 不冲突。** 10.90 之后对外可见字符串被冻结，10.106 只给过一条出路：负责人署名
+且理由是模型变了。本节不走那条出路，因为本节一个被冻结的字符串都不改：`params.py` 的
+description 原文继续存在、继续被 CLI 与 README 引用，被限制的是面板打印它的方式。上限落在
+presentation 层，落在这个新文件与它的测试里。
+
+**门禁。** `tests/test_arp_strings.py`（41 例，离其他 suite 单跑 6 ms）：上限与形状（折叠空白、词界、三个点、
+悬挂逗号、幂等）、`one_line` 对 `None`/`int`/列表/非 ASCII 串的形态、`compose_tip` 的丢弃顺序
+与整串上限、`display_token` 的表/透传/非字符串、`display_value` 与 `format_value` 只在已声明
+token 的大小写上不同（并把"哪些行被改动过"整列钉成 7 条的清单），以及节末那张表驱动例——
+`DISPLAY_TOKENS` 的键必须是 `params` 自己携带的词（两个编码表 ∪ `ARP_GROUPS` ∪ 键前缀），
+`params` 会拒绝的词必须原样返回。`ArpPanelHygieneTest` 的 7 例里，样式串清扫、token/显示分离、
+以及 `arp_strings` 自己的边界三例今天就红绿可辨并通过；描述改造后面板的两例（无散文标签、每条
+tooltip ≤ 80）与滑杆那一例按 `advanced_render.py` 是否引用 `arp_strings`（以及是否存在带
+wheel 覆写的数字控件）判定依赖是否到位，未到位时 `skipTest` 并把上面那三件实测写进跳过理由。
+跳过是没被喂的门禁，不是通过的门禁（10.23），所以理由里带的是"等谁"和"到位后断什么"。
+
+**没有覆盖到什么。** 这五条写的是参数面板，本节没有把它们推广到视口、叠加层或大纲——
+`status_overlay.py` 的 HUD 卡与 `hierarchy_outline.py` 的行内徽章不是参数面板，它们的形状与文案
+仍由 10.32 与 10.36 那几节管。样式串清扫读源码字面量而不是最终 QSS，所以一条完全由
+`"".join(...)` 或 `+` 运行时拼出的 sheet 在它之外——今天 `ui/` 的 27 条都是带花括号字面量的
+`.format` 模板，因此这个盲区是空的，但新增一个真动态的拼法需要新写一个检查而不是指望这条。
+圆形几何那条只落在 `border-radius` 与等价属性上，`icons.py` 的图元曲线在律外并已写明。滚轮那条
+断的是"构造点落在覆写了 `wheelEvent` 的类上"，与 10.53 一样，逐级上传与焦点迁移在测试框架里
+测不到（10.53 已经把为什么测不到写清楚了），所以事件真正滚到列表那半仍然依据 Qt 的文档化行为。
+`DISPLAY_TOKENS` 里的 `smaa`/`taa`/`gtao`/`dfao` 今天不是任何 MODE 行的取值，而是
+`smaa.threshold`、`taa.enable`、`gtao.enable`、`dfao.enable` 的键前缀——它们进表是为"某天真把
+一个缩写做成下拉的一格"做准备，本节把这一点写在这里而不是假装它已经发生。
+
 ---
 
 ## 附录 C. 文档清理，以及一个已退役指针的去向

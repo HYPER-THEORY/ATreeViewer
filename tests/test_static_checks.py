@@ -272,6 +272,13 @@ class StaticCheckTest(unittest.TestCase):
         # the product or the self test reaches it, which is what the two assertions below check.
         "tools/window_frame_time.py": "dev3: prices one presented frame on a live window, so it drives the widget itself",
         "tests/test_advrender_viewport_pump.py": "dev3: hosts a real viewport tab to drive its convergence pump and paint route",
+        # dev6's 10.113 hygiene gate.  Two of that ruling's clauses are properties of built
+        # widgets rather than of source text -- the tooltip a row ends up carrying is written by
+        # whichever of the panel's three mark lanes fired last, and a label's sentence count is
+        # what the layout finally holds -- so the assertion has to walk a live AdvancedRenderTab.
+        # The import is inside those two cases and behind a readiness probe, so a tree that has
+        # not landed the ARP restyle never loads the binding at all.
+        "tests/test_static_rules.py": "dev6: walks the ARP panel's live tooltips and labels for CONTRACT.md 10.113",
         # dev6c's per-frame CPU probe.  Same shape as dev3's window instrument above: the
         # quantity under test is the CPU the ARP frame spends per presented frame on a live
         # orbit, which only exists once a real MainWindow is on screen receiving real

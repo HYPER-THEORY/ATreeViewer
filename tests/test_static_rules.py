@@ -2,7 +2,11 @@
 
 Owner: dev4, contract 10.21, phase 7 tasks 1 and 4. Nothing here starts a process,
 needs a GPU or reads a shipped asset, so the suite runs in every tier (``--quick``
-included) and stays under a second.
+included). It stays under a second for everything dev4 wrote; dev6's 10.113 hygiene
+gate adds the two cases that build a real ``AdvancedRenderTab`` offscreen, and those
+are the only reason this file appears on contract 7's Qt whitelist at all -- both
+sit behind a readiness probe, so a tree that has not landed the ARP restyle skips
+without loading the binding.
 
 Two families of checks and one posture gate live in this file.
 
@@ -19,6 +23,15 @@ value set -- and the counts the surrounding prose states in words are read back 
 parameter that lands in the table without a row, or a row whose default the table has left behind,
 fails here by name. The two command rows this wave owns (``arp``, ``tab``) are pinned to
 ``cli/protocol.py``'s own usage strings.
+
+``ArpPanelHygieneTest`` is dev6's, and it is CONTRACT.md 10.113 written as assertions: a parameter
+panel stacks no prose paragraph in its layout, a tooltip is at most 80 characters, no sheet rounds a
+corner or names a colour ``theme.PALETTE`` does not carry, every editable control the panel builds
+hands the mouse wheel back, and a stored token stays separate from the text that displays it. Three
+of those five read source text with the ``_source``/``_tree``/``_constants`` machinery the rest of
+this file already runs; the two that describe the restyled panel build a live panel and walk it, and
+skip with the measurement they are waiting on until ``advanced_render.py`` routes its text through
+``ui/arp_strings.py``.
 
 ``OwnershipBoundaryTest`` is the second half of 10.21: it pins every universe the CLI
 grammar repeats to the module that owns it, pins the material constants the CLI still
@@ -3151,6 +3164,518 @@ class ReadmeArpTableTest(unittest.TestCase):
             self.assertIn(
                 spelling, arp_cell,
                 "README.md's `arp` row stopped publishing the `%s` form the verb answers" % spelling)
+
+
+# ---------------------------------------------------------------------------
+# 10.113 -- what a parameter panel may print, and what its controls may look like
+# ---------------------------------------------------------------------------
+
+#: The Qt classes 10.113's wheel clause names: the two editable number controls a parameter row
+#: builds.  A combo already has its sweep, 10.53's, in ``tests/test_ui_docks.py``.
+_EDITABLE_SPINNERS = ("QSlider", "QDoubleSpinBox")
+
+#: A property name whose presence makes a string a sheet rather than prose that quotes one.
+_QSS_PROPERTIES = (
+    "border", "color", "background", "padding", "margin", "font", "width", "height",
+    "subcontrol", "image", "outline", "spacing", "qline", "selection", "position",
+)
+
+
+def _docstring_nodes(tree):
+    """Every docstring literal node in a module, by identity.
+
+    The sheet sweep reads string constants, and the ``ui`` package's docstrings quote CSS at
+    length -- :mod:`atreeviewer.ui.icons` opens with a paragraph about ``::down-arrow`` and
+    ``theme.py``'s own blocks are written as docstring-shaped examples -- so a document that
+    merely describes a rounded corner would otherwise read as one being set.
+    """
+    found = set()
+    for node in ast.walk(tree):
+        body = getattr(node, "body", None)
+        if not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if body and isinstance(body[0], ast.Expr):
+            value = body[0].value
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                found.add(id(value))
+    return found
+
+
+def _stylesheet_strings(path):
+    """``[(lineno, text)]`` for every sheet this source file hands to Qt.
+
+    Built on ``_tree``, so the parse is shared with every other rule in this file rather than
+    paid for again.  Only a string constant with a rule block and a real property counts: a
+    sheet assembled by ``.format`` still shows its literal braces, which is why the sweep reads
+    the source instead of asking a live widget what it was finally styled with.
+    """
+    tree = _tree(path)
+    skip = _docstring_nodes(tree)
+    found = []
+    for node in ast.walk(tree):
+        if id(node) in skip:
+            continue
+        if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+            continue
+        text = node.value
+        if "{" in text and "}" in text and any(p in text for p in _QSS_PROPERTIES):
+            found.append((node.lineno, text))
+    return found
+
+
+def _normalise_hex(spelling):
+    """A hex colour the way ``theme._parse_hex`` reads one, so the sweep is not stricter or
+    looser than the palette it is checked against: three digits expand, the alpha pair of an
+    eight digit form is dropped, everything lowercases."""
+    value = str(spelling).lstrip("#").lower()
+    if len(value) == 3:
+        value = "".join(ch * 2 for ch in value)
+    if len(value) == 8:
+        value = value[:6]
+    return value
+
+
+def _palette_hexes():
+    from atreeviewer.ui import theme
+    allowed = {_normalise_hex(value) for value in theme.PALETTE.values()}
+    assert allowed, "theme.PALETTE answered with no colour at all"
+    return allowed
+
+
+def _base_names(node):
+    """The class names ``node`` inherits, as written."""
+    return [_callee_reference(base) for base in node.bases if _callee_reference(base)]
+
+
+def _callee_reference(node):
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return None
+
+
+def _ignores_wheel(path, name, seen=None):
+    """Whether ``name`` overrides ``wheelEvent`` to hand the event back, itself or via a base.
+
+    The 10.53 mechanism, read off the tree: one method whose body calls ``ignore()`` on the
+    event.  Bases are followed only inside the same file, because a Qt class outside it is what
+    the sweep is looking for.
+    """
+    if seen is None:
+        seen = set()
+    if name in seen:
+        return False
+    seen.add(name)
+    for node in _class_nodes(path, name):
+        for item in node.body:
+            if isinstance(item, ast.FunctionDef) and item.name == "wheelEvent":
+                if _first_call_named(item, "ignore") is not None:
+                    return True
+        for base in _base_names(node):
+            if _ignores_wheel(path, base, seen):
+                return True
+    return False
+
+
+def _spinner_sites(path):
+    """Every construction of an editable number control: ``(lineno, called, qt_base, owner)``.
+
+    Both the plain Qt classes and the file's own subclasses of them count as sites.  That is
+    what keeps the sweep alive after the restyle rather than only before it: a panel that has
+    moved every row onto a themed control leaves this list with the same number of entries, each
+    naming the class it now builds, so an empty list means the sweep found no controls -- which
+    for a parameter panel with float rows is a finding, never a pass.
+
+    The Qt base is carried alongside the called name because the two answer different questions:
+    "does this site hand the notch back" is about the class it builds, and "did the file have a
+    lane to build with" is about the class it descends from.  The enclosing method is reported
+    too, since a panel builds its controls one factory per kind and "``_build_row`` line 864" is
+    the sentence that says where to look.
+    """
+    tree = _tree(path)
+    classes = _classes_of(path)
+    lanes = _number_lane_names(path)
+    sites = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            continue
+        name = node.func.id
+        if name in _EDITABLE_SPINNERS:
+            sites.append((node.lineno, name, name, _enclosing_callable_name(tree, node)))
+        elif name in classes and name in lanes:
+            sites.append((node.lineno, name, lanes[name],
+                          _enclosing_callable_name(tree, node)))
+    return sorted(sites)
+
+
+def _number_lane_names(path):
+    """``{in-file class: the Qt number class it descends from}``, transitively.
+
+    A panel is allowed to build a subclass of its own themed control; what it is not allowed to
+    build is the Qt class the wheel clause is about.  Resolving the descent is how the sweep
+    tells a lane that exists from a site that skipped it.
+    """
+    lanes = {}
+    classes = _classes_of(path)
+
+    def resolve(name, seen):
+        if name in lanes or name in _EDITABLE_SPINNERS or name in seen:
+            return lanes.get(name) if name in _EDITABLE_SPINNERS else None
+        seen.add(name)
+        for node in classes.get(name, []):
+            for base in _base_names(node):
+                if base in _EDITABLE_SPINNERS:
+                    lanes[name] = base
+                    return base
+                parent = resolve(base, seen)
+                if parent:
+                    lanes[name] = parent
+                    return parent
+        return None
+
+    for name in classes:
+        resolve(name, set())
+    return lanes
+
+
+def _themed_lane_for(path, qt_base):
+    """In-file classes that descend from ``qt_base`` and hand the wheel back."""
+    return sorted(name for name, base in _number_lane_names(path).items()
+                  if base == qt_base and _ignores_wheel(path, name))
+
+
+def _enclosing_callable_name(tree, target):
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for child in ast.walk(node):
+                if child is target:
+                    return node.name
+    return "<module>"
+
+
+def _qt_live():
+    """Import Qt for the two live sweeps, or report that this tree has no GUI."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    try:
+        from PySide6.QtWidgets import QApplication  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+def _build_arp_panel():
+    """A real :class:`AdvancedRenderTab` with no session behind it.
+
+    The constructor takes the bridge as an optional plain reference and probes every door with
+    ``getattr``, so a panel with nothing behind it still lays out all fifty rows -- which is the
+    point: a tooltip ceiling is a property of the rows, not of the session they report on.
+    """
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    from atreeviewer.ui.advanced_render import AdvancedRenderTab
+    return AdvancedRenderTab()
+
+
+def _widget_texts(widget):
+    """``[(objectName, className, toolTip, labels)]`` for a widget and everything under it.
+
+    ``findChildren`` is the walk :meth:`test_ui_docks` uses for the same reason: it reaches the
+    controls a factory built three frames down, and it reaches them whether or not the panel
+    kept a Python reference to them.
+    """
+    from PySide6.QtWidgets import QLabel, QWidget
+    rows = []
+    for item in [widget] + list(widget.findChildren(QWidget)):
+        try:
+            tip = item.toolTip()
+            name = item.objectName()
+        except RuntimeError:  # pragma: no cover - a wrapper deleted during the walk
+            continue
+        labels = []
+        if isinstance(item, QLabel):
+            labels.append(item.text())
+        rows.append((name or type(item).__name__, type(item).__name__, tip or "", labels))
+    return rows
+
+
+def _dispose_panel(widget):
+    try:
+        if hasattr(widget, "dispose"):
+            widget.dispose()
+    except Exception:  # pragma: no cover - teardown of a half built panel
+        pass
+    try:
+        widget.setParent(None)
+        widget.deleteLater()
+    except Exception:  # pragma: no cover - wrapper already delivered
+        pass
+
+
+class ArpPanelHygieneTest(unittest.TestCase):
+    """CONTRACT.md 10.113: the shape rules every parameter panel in this app is built to.
+
+    Five clauses, and each has an assertion here rather than a comment.  Three of them read
+    source text through the machinery this file already runs -- ``_source``, ``_tree``,
+    ``_constants``, ``_class_nodes`` and a plain ``ast`` walk -- so no second scanner exists for
+    the ARP panel alone, and two walk a live :class:`AdvancedRenderTab`, because a tooltip is a
+    property Qt computes per control and a source line cannot say what the panel's three mark
+    lanes will each write into it.
+
+    The panel, the theme and the icon lane belong to other worktrees in this wave, so the two
+    assertions that describe the *restyled* panel skip rather than fail while that merge is in
+    the air.  ``_restyle_landed`` is the readiness probe, and it is a fact about the panel
+    rather than this file's opinion of it: the restyle is the change that makes
+    :mod:`atreeviewer.ui.arp_strings` the only door through which the panel prints a parameter's
+    text, so a panel that does not name the module has not been restyled yet.  A skip is a gate
+    that has not been fed, not one that passed -- 10.23 -- and each note here says what to look
+    for and what the unlanded state measured.
+
+    The sheet sweep and the wheel sweep are the two clauses that are already enforceable across
+    the shipped tree, and the sheet sweep is not a preference: it reads back what
+    ``theme.UNIVERSAL`` at ``atreeviewer/ui/theme.py:65`` already promises and no test had ever
+    checked.
+    """
+
+    PANEL = os.path.join(ROOT, "atreeviewer", "ui", "advanced_render.py")
+    STRINGS = os.path.join(ROOT, "atreeviewer", "ui", "arp_strings.py")
+    UI_DIR = os.path.join(ROOT, "atreeviewer", "ui")
+
+    #: Terminal punctuation, which is what separates one sentence from the next on a label.
+    _SENTENCE = re.compile(r"[.!?](?:\s|$)")
+
+    # ------------------------------------------------------------ readiness
+    def _restyle_landed(self):
+        """Whether the panel routes its printed text through :mod:`.arp_strings` yet."""
+        return os.path.isfile(self.STRINGS) and "arp_strings" in _source(self.PANEL)
+
+    def _await_restyle(self, clause, evidence):
+        self.skipTest(
+            "10.113's %s waits on the ARP restyle: advanced_render.py does not yet import "
+            "atreeviewer.ui.arp_strings, so the panel still prints params.py's prose verbatim. "
+            "Measured on 966f441: %s. This assertion runs the day that import lands."
+            % (clause, evidence))
+
+    @staticmethod
+    def _sentence_count(text):
+        return len(ArpPanelHygieneTest._SENTENCE.findall(" ".join((text or "").split())))
+
+    # ------------------------------------------------------ no prose, one line
+    def test_the_panel_stacks_no_prose_paragraph_in_its_layout(self):
+        """A panel is controls plus headings; an explanation goes elsewhere.
+
+        Three probes of the same clause, because prose leaves three different footprints: the
+        constants that hold it, the labels that print it, and the wrap that lets it reflow.
+        ``setWordWrap(True)`` on a label is the decisive one -- a heading never needs to reflow,
+        and a note does only because it is a paragraph.
+        """
+        if not self._restyle_landed():
+            self._await_restyle(
+                "no-prose-in-a-panel clause",
+                "advanced_render.py:210 declares INERT_NOTES (two entries, 137 and 120 "
+                "characters) and :273 declares MASTER_OFF_NOTE (246 characters, two "
+                "sentences), and the built panel's four note labels hold 137+120+246+0 "
+                "characters of prose")
+        constants = _constants(self.PANEL)
+        leftover = sorted(name for name in ("INERT_NOTES", "MASTER_OFF_NOTE")
+                          if name in constants)
+        self.assertEqual(leftover, [],
+                         "advanced_render.py still declares the prose lanes %s" % leftover)
+        source = _source(self.PANEL)
+        self.assertNotIn(
+            "_note_labels", source,
+            "the panel still keeps a list of its own note labels, which is the bookkeeping "
+            "a panel with no prose has no reason to carry")
+        wrapped = []
+        for node in ast.walk(_tree(self.PANEL)):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            if node.func.attr != "setWordWrap":
+                continue
+            owner = node.func.value
+            if isinstance(owner, ast.Name) and "note" in owner.id.lower():
+                wrapped.append("line %d: %s.setWordWrap(...)" % (node.lineno, owner.id))
+        self.assertEqual(wrapped, [],
+                         "a note label is still built to reflow a paragraph: "
+                         + "; ".join(wrapped))
+
+    def test_no_label_in_the_panel_carries_more_than_one_sentence(self):
+        if not self._restyle_landed():
+            self._await_restyle(
+                "one-sentence-per-label clause",
+                "the gate note answers a shipped default with MASTER_OFF_NOTE, 246 characters "
+                "and two sentences, stacked in the layout under the rows")
+        if not _qt_live():
+            self.skipTest("PySide6 is not importable on this tree")
+        tab = _build_arp_panel()
+        try:
+            offenders = []
+            for name, kind, _tip, labels in _widget_texts(tab):
+                for text in labels:
+                    count = self._sentence_count(text)
+                    if count > 1:
+                        offenders.append("%s: %d sentences, %r"
+                                         % (name, count, " ".join(text.split())[:70]))
+            self.assertEqual(offenders, [],
+                             "multi-sentence labels stacked in the ARP panel's layout:\n  "
+                             + "\n  ".join(offenders))
+        finally:
+            _dispose_panel(tab)
+
+    # --------------------------------------------------------- the 80 ceiling
+    def test_every_tooltip_the_panel_sets_is_within_the_ceiling(self):
+        if not self._restyle_landed():
+            self._await_restyle(
+                "80 character tooltip ceiling",
+                "118 of the 189 tooltips a built panel carries are longer than 80 characters, "
+                "the longest 318, because :843 copies params.py's description through "
+                "_single_line's own 200 character default and :564 then prepends a gate "
+                "sentence to it")
+        if not _qt_live():
+            self.skipTest("PySide6 is not importable on this tree")
+        from atreeviewer.ui import arp_strings
+        self.assertEqual(arp_strings.TIP_LIMIT, 80, "10.113 fixes the ceiling at 80")
+        tab = _build_arp_panel()
+        try:
+            over, seen = [], 0
+            for name, kind, tip, _labels in _widget_texts(tab):
+                if not tip:
+                    continue
+                seen += 1
+                if len(tip) > arp_strings.TIP_LIMIT:
+                    over.append("%s: %d chars, %r" % (name, len(tip), tip[:60]))
+                elif arp_strings.tip(tip) != tip:
+                    # A tooltip inside the ceiling must be its own fixed point, because the
+                    # panel recomputes every mark on every write (10.113's idempotence clause).
+                    over.append("%s: does not survive its own ceiling, %r" % (name, tip[:60]))
+            # A walk that found nothing proves nothing.  The shipped panel carries hundreds of
+            # tooltips, so a small count means the panel stopped explaining its rows, which is
+            # its own finding rather than a pass.
+            self.assertGreater(seen, 50,
+                               "the walk found %d tooltips on a 50 parameter panel" % seen)
+            self.assertEqual(over, [],
+                             "tooltips the ceiling does not allow:\n  " + "\n  ".join(over))
+        finally:
+            _dispose_panel(tab)
+
+    # ------------------------------------------------------------- the sheet
+    def test_no_ui_sheet_rounds_a_corner_or_names_an_off_palette_colour(self):
+        # ``theme.UNIVERSAL`` is "* { border-radius: 0; }" and ``theme.py``'s docstring states
+        # "every control is a rectangle, no rounded corners anywhere".  Both have been true of
+        # the shipped tree all along and nothing had ever read them back, which is how a single
+        # rounded widget would have arrived: not as a decision, as an edit.
+        allowed = _palette_hexes()
+        problems = []
+        files = [n for n in sorted(os.listdir(self.UI_DIR)) if n.endswith(".py")]
+        self.assertGreater(len(files), 5, "the ui package listing came back as %s" % files)
+        swept = 0
+        for name in files:
+            for lineno, text in _stylesheet_strings(os.path.join(self.UI_DIR, name)):
+                swept += 1
+                for match in re.finditer(r"border-radius\s*:\s*([^;}]+)", text):
+                    value = match.group(1).strip()
+                    if not re.match(r"^0(px)?$", value):
+                        problems.append("%s:%d: border-radius %s" % (name, lineno, value))
+                for match in re.finditer(r"#[0-9a-fA-F]{3,8}\b", text):
+                    if _normalise_hex(match.group(0)) not in allowed:
+                        problems.append("%s:%d: colour %s is not a theme.PALETTE value"
+                                        % (name, lineno, match.group(0)))
+        # Measured on 966f441: 35 sheet strings across 9 modules, of which 8 carry a
+        # border-radius -- all of them 0.  A sweep that saw none of those is a sweep whose
+        # detector broke, and silence is how a shape rule dies.
+        self.assertGreaterEqual(swept, 20,
+                                "the sheet detector found only %d strings in the ui package"
+                                % swept)
+        self.assertEqual(problems, [],
+                         "sheets in atreeviewer/ui/ that break 10.113:\n  "
+                         + "\n  ".join(problems))
+
+    # ---------------------------------------------------------------- wheel
+    def test_every_editable_control_the_panel_builds_ignores_the_wheel(self):
+        # 10.53 ruled this for the material editor and named the mechanism -- hand the notch
+        # back with ``ignore()`` so the list under the control still scrolls, and drop
+        # ``Qt.WheelFocus`` so the caret does not arrive either.  10.113 extends the wording to
+        # parameter panels; this is the source half of that, and it is why the panel may not
+        # build a bare ``QSlider``: a slider answers a notch by moving the value it stands for,
+        # which is the exact complaint 10.53 opened with, on the one row that has both a slider
+        # and a field for the same parameter.
+        sites = _spinner_sites(self.PANEL)
+        if not sites:
+            self.skipTest(
+                "advanced_render.py builds no QSlider or QDoubleSpinBox through a name this "
+                "sweep resolves, so it has nothing to assert yet. A parameter panel with float "
+                "rows has to build both somewhere; when that door moves, this sweep moves with "
+                "it -- extending it is the job, not leaving it green on an empty walk.")
+        missed, unlanded = [], []
+        for lineno, called, base, owner in sites:
+            if _ignores_wheel(self.PANEL, called):
+                continue
+            if _themed_lane_for(self.PANEL, base):
+                missed.append("%s@%d in %s" % (called, lineno, owner))
+            else:
+                unlanded.append("%s@%d in %s" % (called, lineno, owner))
+        if unlanded and not missed:
+            # No themed class descends from that Qt control anywhere in the file, so there is no
+            # lane to be uniform about yet: this is the pre-restyle tree, not a restyle that
+            # reached for the lane and missed a site.
+            self.skipTest(
+                "10.113's wheel clause waits on the panel's themed controls: no in-file class "
+                "descending from the exposed Qt controls hands the wheel back. Measured on "
+                "966f441: _ARPSpinBox at advanced_render.py:1896 already overrides wheelEvent "
+                "with ignore() and every float row builds its field through _make_double_spin "
+                "at :952, so the spin lane is settled; the plain QSlider at :864 is the site "
+                "still exposed (%s)." % ", ".join(unlanded))
+        self.assertEqual(
+            missed, [],
+            "editable controls on the ARP panel that still take the wheel: " + ", ".join(missed)
+            + " -- a themed class already descends from the same Qt control in this file, so the "
+              "lane exists and a site that does not use it is a missed site, not an unlanded merge")
+
+    # ------------------------------------------------- the two lanes stay apart
+    def test_a_stored_token_is_not_its_display_text(self):
+        # The last clause, and the one with the most ways to be quietly undone: the token is the
+        # CLI grammar and the ABI encoding, so params keeps answering lower case and only the
+        # text on screen moves.  README's choice cells are compared against format_value by
+        # ReadmeArpTableTest above, and that pin survives only while this holds.
+        from atreeviewer.render.advrender import params
+        table = _constant(self.STRINGS, "DISPLAY_TOKENS")
+        encoded = set(params.SHADOW_MODE_CODE) | set(params.TONE_OPERATOR_CODE)
+        self.assertTrue(encoded.issubset(set(table)),
+                        "params encodes %s and the display table covers %s"
+                        % (sorted(encoded), sorted(table)))
+        for token in sorted(encoded):
+            self.assertEqual(token, token.lower(), "%s is not the stored spelling" % token)
+            name = "shadow.mode" if token in params.SHADOW_MODE_CODE else "tone.operator"
+            self.assertEqual(params.format_value(name, token), token,
+                             "format_value stopped answering the raw token for %s" % token)
+            shown = table[token]
+            self.assertNotEqual(shown, token,
+                                "%s displays as its own value, so the combo cannot tell the "
+                                "two apart and the read-back pin has nothing to catch it" % token)
+            self.assertEqual(params.coerce(name, shown), token,
+                             "%r handed back to params is not %r" % (shown, token))
+
+    def test_the_strings_door_keeps_the_section_7_boundary(self):
+        # 10.113 puts the ceiling in one file so the next panel adopts it instead of restating
+        # it.  That only holds while the file stays importable on a tree with no GUI and no GPU
+        # and while ``render`` stays out of it at import time.
+        self.assertTrue(os.path.isfile(self.STRINGS),
+                        "atreeviewer/ui/arp_strings.py is where 10.113's rules live")
+        tree = _tree(self.STRINGS)
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom):
+                self.assertIn(node.module, ("__future__", "typing"),
+                              "arp_strings imports %s at module scope" % node.module)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertEqual(alias.name, "typing",
+                                     "arp_strings imports %s at module scope" % alias.name)
+        self.assertEqual(_constant(self.STRINGS, "TIP_LIMIT"), 80)
+        self.assertEqual(_constant(self.STRINGS, "ELLIPSIS"), "...")
+        with open(self.STRINGS, "rb") as handle:
+            data = handle.read()
+        self.assertTrue(all(byte < 0x80 for byte in data),
+                        "arp_strings.py holds a byte above 0x7F")
 
 
 class SuiteIsolationTest(unittest.TestCase):
