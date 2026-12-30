@@ -9354,6 +9354,99 @@ wheel 覆写的数字控件）判定依赖是否到位，未到位时 `skipTest`
 
 ---
 
+## 10.114 量测窗口根本不许映射：副屏只是退路，不出现才是正解
+
+**本节立一条纪律，不立新文件。** 负责人要求"禁止把测试窗口放在主屏"，而运行中的 agent 没有
+收件箱——这句话唯一能生效的形态是代码：机制落在已有的 `tools/arp_ui_shot.py`，规则落在本节，
+任何脚本 import 即可，不靠自觉，也不新增一份文档去承载同一句话。
+
+**先说一个被本节推翻的做法，因为它正是投诉的来源。** 第一版实现是"先 `show()`，再把窗口
+`move()` 到副屏"。这是错的，而且错在原理上：Qt 在 `show()` 那一刻就已经按默认位置在主屏上
+建好并映射了原生窗口，`move()` 只能把它搬走，搬不掉那一次闪现。负责人看到的"主屏不断弹出
+Python 窗口"就是这条路径的产物——它不是哪个 agent 没守规矩，规矩本身写错了。
+
+**正解是在建窗之前取消映射。** `widget.setAttribute(Qt.WA_DontShowOnScreen, True)` 必须在
+`show()` 之前设；设了之后 Qt 仍然创建平台窗口、仍然走布局、仍然有 backing store，于是
+`widget.isVisible()` 为真而 `widget.windowHandle().isVisible()` 为假——窗口在任何一块屏上都不
+出现。本机实测（`tools/arp_ui_shot.py` 同一份参数跑两遍）：
+
+| | 映射版（旧） | 不映射版（新） |
+|---|---|---|
+| `view_w360.png` 尺寸 | **368x805** | **360x780** |
+| 面板 viewport @360 | 332 | **324** |
+| 面板 viewport @420 / @473 | 392 / 445 | **384 / 437** |
+| `body_w360.png` 内容 | sha256 `d728381b15aa70ed` | **同一串** |
+| `full_w360.png` 内容 | sha256 `a2f20a552086ea75` | **同一串** |
+| demand 侧读数 | `max demand 614 (light.dir)` | **同一句** |
+
+**这张表里最要紧的不是"少了一次闪现"，而是那 8 个像素是量测伪影。** 被映射的 top-level 在
+Windows 上带边框与标题栏，于是截图是 368x805 而不是请求的 360x780，视口宽度被窗口框吃掉一截，
+读出来是 `W-28`；产品里这块面板是**嵌在 dock 里的，没有窗口框**，真实关系是 `W-36`（面板自身
+留白 24 + 主题滚动条 12，实测 `QScrollArea` 336、viewport 324、`verticalScrollBar().width()`
+12）。也就是说 10.113 之后被反复引用的 `332 / 392 / 445` 三个数从今以后作废，替换成
+`324 / 384 / 437`；`demand` 那一侧不受影响，因为 `host` 一直是 614。像素哈希相同则证明
+"不映射"没有拿保真度去换安静。
+
+**四条规则：**
+
+1. 量测用的 top-level 一律走 `show_parked()`（harness 内）或模块级
+   `show_on_secondary(QtGui, widget)`（手写脚本）：先 `WA_DontShowOnScreen`，再 `show()`，
+   再把平台窗口指到目标屏。任何直接 `widget.show()` 的探针都算违规，因为它必然在主屏映射一次。
+   光靠"记得停车"挡不住手写脚本——本节第一版就是这么漏的。所以 `tools/arp_ui_shot.py` 另给
+   一张网：`install_never_map(app)` 在 `QApplication` 建好之后装一个应用级事件过滤器，任何
+   还没挂 `WA_DontShowOnScreen` 的 top-level 一到 `QEvent.Show` 就被当场补上，并计入
+   `guard.caught`。手写探针在 `QApplication([])` 之后加这一行，就已经不可能刷主屏，无论它
+   后面怎么写。harness 默认装这张网，`--allow-map` 才摘掉。
+2. 平台窗口要指向**副屏**：`windowHandle().setScreen(chosen)`。这一步管的是 DPR 从哪块屏来——
+   本机主屏 `DELL P2725QE` 是 `dpr 1.75`、几何 `0 0 2194 1234`，副屏 `DELL U2412M` 是
+   `dpr 1.0`、几何 `-1920 0 1920 1200`。同一块面板在两屏上的 grab 相差 1.75 倍像素，把一屏的
+   宽度当成另一屏的退步，就是一条假数字。位置仍然按那块屏自己的原点加边距算
+   （`PARK_MARGIN = 24`），左侧副屏的 `x` 是负数（本机 `-1920`），那是正确值，不许夹到 0。
+3. 产出清单或报告里记下屏名、DPR，以及**窗口是否真的没映射**。`tools/arp_ui_shot.py` 现在每个
+   run 带 `screen`（实测 `secondary DELL U2412M`）、`mapped`（实测 `False`）与
+   `device_pixel_ratio`，屏列表另记每块屏自己的 `dpr`；environment 块再带
+   `never_map_caught`——面板本体应当永远是 0，实测的 2 来自 `--popups` 那两次
+   `showPopup()`，见本节末。
+4. 真没有副屏时就在主屏上跑，并在输出里说明——`_capture_screen` 这时返回
+   `"primary NAME (no secondary screen)"`，让这一轮继续而不是失败。单屏机器上判测试红是错的，
+   而且规则的本意（别压住工作台）由第一条的"不映射"达成，与有几块屏无关。
+
+**第五前提是平台，但平台不是靠 shell 里 export 来的。** `offscreen` 加载的是空字体库（本机实测
+`QFontDatabase().families()` 返回 **0** 条），于是一句请求的粗体静默解析成常规，量到的宽度全部
+偏低；所以任何关于尺寸或字重的**读数**都要走原生插件。这句话在上一版里被写成"export
+`QT_QPA_PLATFORM=windows`"，那是本节留下的第二个坑，而且比第一个坑大：
+
+* 探针侧本来就不需要 export。`tools/arp_ui_shot.py` 在自己的进程里把变量按 `--platform`
+  （默认 `windows`）写死，`_import_qt` 在 `import PySide6` 之前完成，所以 shell 里设不设都一样。
+* 测试侧 export 则是灾难。每个 UI 套件用的都是 `os.environ.setdefault("QT_QPA_PLATFORM",
+  "offscreen")`——`setdefault` 让位于环境，于是那一句 export 把整套 `tests/test_ui_docks.py`
+  （49 处 `.show()`）连同另外五个套件全都推到原生插件上跑，测试一跑就是几十扇真窗口按默认位置
+  砸在主屏上。投诉里的"不断弹出"到这个阶段已经不是探针的锅，是**跑测试**的锅。
+
+修法落在唯一所有人都路过的地方：`tests/selftest.py` 在 `import harness` 之后**硬写**
+`QT_QPA_PLATFORM=offscreen`，除非环境里明确有 `ATREEVIEWER_WINDOWED_QT=1`。也就是说 tier 的
+平台由 runner 定，不由 shell 定；要原生读数的地方自己写（`arp_ui_shot.py` 就是），谁也拦不住。
+实测：带 `QT_QPA_PLATFORM=windows` 跑 `--suite test_ui_docks --suite test_advrender_panel
+--suite test_static_checks`，runner 报 `qt platform offscreen`，**405 pass, 0 fail**，主屏零窗口。
+
+唯一合法的例外是 `tools/window_frame_time.py`：它测的是真实呈现帧时，`claim_environment()` 会
+主动把 `QT_QPA_PLATFORM` 与 `QT_QPA_PLATFORM_OFFSCREEN` 从环境里**删掉**（`tests/
+test_advrender_viewport_pump.py` 的 `test_a_window_run_still_claims_the_environment_it_needs`
+就是钉这一条的）。它必然在主屏开一扇真窗口，所以它属于性能测试阶段，不属于本轮修复——本轮任何
+agent 跑它都算违规。
+
+**没有覆盖到什么。** 本节管的是量测用的临时 top-level，不管产品窗口开在哪——那是用户的屏。
+`mapped` 只断言"没映射"，不断言"没创建"：原生窗口照样存在，所以任何依赖真实屏幕合成的行为
+（例如某些驱动下的 DWM 缩略图）不在本节的保证范围之内。弹窗那一道（`--popups`）走的是
+`QComboBox.showPopup()` 后抓 `combo.view()`，父窗未映射时视图仍能 `grab()`（实测 480x105），
+但这条道比面板本体少一层证据，凡是拿弹窗截图下结论的，仍要把 `view.grab()` 的尺寸与预期列出来。
+网装好之后这一道也被顺带按住：`showPopup()` 的容器是它自己的 top-level，两次弹就两次被
+`install_never_map` 接住（实测 `never_map_caught 2`），而 `popup_count.png` 里
+`512/1024/2048/4096` 四格与选中行的高亮、`popup_mode.png` 里 `pcf/pcss/vsm` 三格都照旧可读——
+"不映射"同样没有拿弹窗的可读性去换安静。
+
+---
+
 ## 附录 C. 文档清理，以及一个已退役指针的去向
 
 
