@@ -1178,13 +1178,23 @@ class TestPanelDirectionRow(unittest.TestCase):
         Compared to a colour row rather than only to a number, because the comparison is what
         dev5's dock floor is derived from: the panel is as wide as its widest row, and a
         direction row that stops being that row is the change.
+
+        Guarded on the merged tree, and the guard is the finding rather than a way around it.
+        The claim used to be font-free because both rows were made of the same thing: three
+        buttoned boxes apiece, each inflating with the face.  It is no longer.  A colour row's
+        component box is ``advanced_render.AXIS_FIELD_W`` -- a pinned 56 px that does not move
+        with the font -- while a triple's field measures its own digits, so the two rows trade
+        places depending on which typeface is loaded.  Measured natively the direction row is
+        425 px against the colour row's 432, which is the fit working; under ``offscreen``'s
+        empty font database each field inflates to 96 px, the triple to 310 and the row to 557,
+        and the same assertion reads backwards about a face the product never ships with.
         """
+        _require_metrics(self)
         demand = int(self.row.host.minimumSizeHint().width())
         colour = int(self.tab._rows["light.color"].host.minimumSizeHint().width())
         self.assertLess(demand, colour,
                         "the direction row still decides the panel's width (%s vs %s)"
                         % (demand, colour))
-        _require_metrics(self)
         self.assertLessEqual(demand, self.ROW_BUDGET_W,
                              "the direction row asks %d px, over the %d px it was fitted to"
                              % (demand, self.ROW_BUDGET_W))

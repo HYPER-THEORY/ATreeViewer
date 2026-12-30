@@ -130,6 +130,20 @@ def _kind_of(name: str) -> str:
     return params.spec(name).kind
 
 
+def _component_boxes(field: QWidget) -> list:
+    """The three component boxes of a vector field, whichever composite it is.
+
+    A colour row's field is :class:`advanced_render._VectorField` and exposes ``cells``; a
+    direction row's is :class:`atreeviewer.ui.arp_vector.VectorTriple` and exposes
+    ``fields()``.  Defect 7 is a claim about the boxes either way, so the gate asks both the
+    same question instead of learning which widget owns which row.
+    """
+    cells = getattr(field, "cells", None)
+    if cells is not None:
+        return list(cells)
+    return list(field.fields())
+
+
 class _ArpRefused(Exception):
     """A session's refusal, in the shape ``cli/controller.py`` raises one (``CommandError``)."""
 
@@ -593,7 +607,7 @@ class TestRowsComeFromTheTable(_PanelCase):
         for name, field in fields.items():
             self.assertEqual(ref.geometry().left(), field.geometry().left(), name)
             self.assertEqual(ref.geometry().right(), field.geometry().right(), name)
-            widths = set(cell.width() for cell in field.cells)
+            widths = set(cell.width() for cell in _component_boxes(field))
             self.assertEqual(1, len(widths), "{0} cells {1}".format(name, sorted(widths)))
         spin = tab.row_widget("ground.size").findChild(QDoubleSpinBox)
         self.assertIsNotNone(spin)

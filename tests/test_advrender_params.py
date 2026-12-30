@@ -382,16 +382,24 @@ def _panel_geometry():
 #: and a title bar, so the old capture measured a viewport the product never has.
 PANEL_SCREEN_PX = 756
 
-#: The component box of a colour row, in logical pixels: its ``minimumSizeHint`` width built on
-#: the secondary screen at DPR 1.0 under the shipped sheet, for a 0.000..1.000 field carrying an
-#: ``X `` prefix.  This is the measure ``advanced_render.NUMBER_FIELD_W`` copies, because it is
-#: the only numeric box on the panel whose contents a table entry cannot outgrow.
-COLOUR_FIELD_PX = 133
+#: The whole box of a colour row, in logical pixels: :class:`_VectorField`'s own
+#: ``minimumSizeHint`` on the merged tree -- three :data:`AXIS_FIELD_W` cells, one
+#: :data:`SPIN_STRIP_W` arrow column and two :data:`_FRAME_W` borders, measured 185 px on the
+#: secondary screen at DPR 1.0.  A float field pinned wider than this stops sharing the row's
+#: middle with its slider.  This is the ceiling, not the pin.
+#:
+#: It used to read ``COLOUR_FIELD_PX = 133`` and to be called the colour row's *component* box,
+#: which is what ``arp-ui-labels`` pinned its float field to.  Measured on that branch's own
+#: panel the component box of ``ground.color`` was 120 px, not 133, and the colour row has since
+#: become a :class:`_VectorField` whose component box is 56 px, so the 133 was never a copy of
+#: anything and its referent no longer exists.
+VECTOR_FIELD_PX = 185
 
 #: The widest a float row's own field ever wants to be, measured across all 28 float rows on the
-#: shipped table: ``ground.offset`` and ``shadow.vsm_min_variance`` at three decimal places.
-#: Pin a row's field narrower than this and the value it holds stops being readable.
-FLOAT_FIELD_FLOOR_PX = 129
+#: merged tree: 106 px at one decimal place, 112 at two, 118 at three and 124 at four
+#: (``ground.offset`` and ``shadow.vsm_min_variance``).  Pin a row's field narrower than this and
+#: the panel is pinning it below what the table asks for.
+FLOAT_FIELD_FLOOR_PX = 124
 
 #: Labels the table ships more than once that the screen rule does NOT clear, carrying the
 #: pitch-derived distance recorded when the pair was argued.  The reviewer's pass accepted
@@ -683,11 +691,15 @@ class TableModelTest(unittest.TestCase):
         field's width from that field's own ``sizeHint``, which is a function of the decimals
         ``_spin_places`` gives it: measured on the built panel the 28 float rows shipped boxes of
         110, 116, 123 and 129 px, all right-aligned on the same edge but opening at four
-        different left edges.  The panel now fixes them to ``NUMBER_FIELD_W``, taken from the
-        colour row's component box.  The band asserted here is what that pin has to stay inside:
-        at least ``FLOAT_FIELD_FLOOR_PX`` or the widest float value the table can produce is cut,
-        at most ``COLOUR_FIELD_PX`` or the field stops matching the box it was pinned to and eats
-        the slider instead.
+        different left edges.  The panel fixes them to ``NUM_FIELD_W`` instead.  The band asserted
+        here is what that pin has to stay inside: at least ``FLOAT_FIELD_FLOOR_PX`` or a row is
+        pinned below the width the table's own decimal counts ask for, and at most
+        ``VECTOR_FIELD_PX`` -- the whole colour row's box -- or the field eats its slider.  The
+        pin is NOT copied from the colour row's component box any more; see that constant's note
+        for the measurement that killed the claim.  What defect 7 asks for is one width and one
+        right edge, and the right edge is a property of the row, not of this number: the field is
+        right aligned against the reset mark, so it ends where the colour and direction frames
+        end however wide it is.
         """
         pitch, column = _panel_geometry()
         self.assertEqual(pitch, 42,
@@ -702,17 +714,22 @@ class TableModelTest(unittest.TestCase):
         self.assertEqual(LABEL_COLUMN_DESIGN_PX, column,
                          "the name column drifted off the pinned %d px" % LABEL_COLUMN_DESIGN_PX)
         widths = _first_call_args(PANEL_SOURCE, "setFixedWidth")
-        self.assertIn("NUMBER_FIELD_W", widths,
-                      "the panel no longer fixes a number field to NUMBER_FIELD_W (it passes "
+        self.assertIn("NUM_FIELD_W", widths,
+                      "the panel no longer fixes a number field to NUM_FIELD_W (it passes "
                       "%s), so the boxes are back to taking their width from each field's own "
                       "sizeHint" % sorted(widths))
-        number = _source_int(_source_assignments(PANEL_SOURCE, ("NUMBER_FIELD_W",))
-                             ["NUMBER_FIELD_W"], {})
-        self.assertTrue(FLOAT_FIELD_FLOOR_PX <= number <= COLOUR_FIELD_PX,
+        number = _source_int(_source_assignments(PANEL_SOURCE, ("NUM_FIELD_W",))
+                             ["NUM_FIELD_W"], {})
+        self.assertTrue(FLOAT_FIELD_FLOOR_PX <= number <= VECTOR_FIELD_PX,
                         "the shared number field is %d px, outside the %d..%d px band: below the "
-                        "floor a three decimal float value is cut, above the colour row's box it "
-                        "is no longer the box it was pinned to"
-                        % (number, FLOAT_FIELD_FLOOR_PX, COLOUR_FIELD_PX))
+                        "floor a row is pinned under the width its own decimal count wants, "
+                        "above the colour row's whole box it stops leaving its slider any room"
+                        % (number, FLOAT_FIELD_FLOOR_PX, VECTOR_FIELD_PX))
+        self.assertEqual(FLOAT_FIELD_FLOOR_PX, number,
+                         "the shared number field is %d px but the widest float row on the "
+                         "merged table wants %d px; the pin is supposed to BE that measure, so "
+                         "either a row gained decimals or the pin drifted" % (number,
+                                                                              FLOAT_FIELD_FLOOR_PX))
 
     def test_the_panel_names_the_master_switch_by_the_label_the_row_wears(self):
         """A sentence that sends a person to a row has to use the name that row carries.

@@ -239,17 +239,6 @@ ROW_INDENT = (arp_sections.BAR_W + arp_sections.MARK_EDGE + arp_sections.LEVEL_S
 MARK_PX = 14
 #: A colour picker's chip is a value readout, so it takes the mark's box and no more.
 SWATCH_PX = 16
-#: The width of every number field the panel fixes, in logical pixels.  A float row used to
-#: take its field's width from that field's own ``sizeHint``, which is a function of
-#: :func:`_spin_places` -- measured on the secondary screen at DPR 1.0: 110 px at one decimal
-#: place, 116 at two, 123 and 129 at three.  Twenty eight float rows therefore opened their
-#: boxes at four different x while their right edges all sat on 589.  133 is the colour row's
-#: component box: the widest numeric box on the panel whose contents a table entry cannot
-#: outgrow (a colour is three digits and a point), so a float field pinned to it matches that
-#: box and, because both rows end in the same reset mark, shares its right edge with the row's
-#: Z box.  A direction row is left alone: ``AXIS_LIMIT`` makes its own box 144 px wide, and
-#: that row's fit is a separate change.
-NUMBER_FIELD_W = 133
 #: Direction components are edited as plain numbers.  ``params`` refuses a zero vector and
 #: ``abi`` normalises, so the widget needs no bound tighter than "finite and typeable".
 AXIS_LIMIT = 16.0
@@ -271,9 +260,22 @@ SPIN_STRIP_W = 15
 #: 4 of padding and 2 of frame -- and 56 leaves room for the caret and a selection.
 AXIS_FIELD_W = 56
 #: A float row's field, which keeps its own buttons and so pays for them: 15 px of arrows inside
-#: a 1 px frame.  Sized to the widest number any float row prints (``-16.000`` at three places,
-#: or a six-place value the table's own ``step`` demands) rather than to Qt's own 134 px guess,
-#: which counts a button column it has already counted.
+#: a 1 px frame.  124 is not an opinion, it is the widest ``sizeHint`` any float row on the
+#: shipped table asks for: measured on the merged tree on the secondary screen at DPR 1.0, the 28
+#: float rows want 106 (one place), 112 (two), 118 (three) and 124 (four -- ``ground.offset`` and
+#: ``shadow.vsm_min_variance``), so the pin is the table's own ceiling and no row is pinned below
+#: what it wants.  Pinned narrower the box stops being one measure again; pinned wider it buys
+#: nothing -- the widest string any float row can print is 35 px against a 97 px line edit, and
+#: ``-16.000`` at three places (40 px) or five (53 px) still fits with 44 px to spare.
+#:
+#: The earlier claim that this number copies the colour row's component box is gone with its
+#: evidence: ``arp-ui-labels`` pinned 133 as "the shipped colour row's component-box minimum",
+#: but that box measured 120 px on its own branch, and after the colour row became a
+#: :class:`_VectorField` its component box is :data:`AXIS_FIELD_W` -- 56 px.  There is no 133 px
+#: box on this panel to match.  What defect 7 actually asks for is one width for every numeric box
+#: and one right edge for every row, and both are properties of this layout rather than of this
+#: number: the field is right aligned against the reset mark, so its frame ends where the colour
+#: and direction frames end (418 px at the 420 px panel) whatever it is pinned to.
 NUM_FIELD_W = 124
 #: The scoped sheets.  ``theme.py``'s ``QAbstractSpinBox { padding: 6px; min-height: 22px }`` is
 #: right for a field standing on its own and ruinous for a cell inside a composite: 6 px of
