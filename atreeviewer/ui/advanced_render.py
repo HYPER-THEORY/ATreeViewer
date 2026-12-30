@@ -223,9 +223,11 @@ What the panel prints, and how far (CONTRACT.md 10.113, owner dev6's module, dev
     :func:`arp_strings.tip` / :func:`arp_strings.compose_tip` capitalise a whole lower-case word
     that :data:`arp_strings.DISPLAY_TOKENS` spells in capitals before they bound the line.  That is
     why the two lanes can disagree on case and must not be joined anywhere else: the tooltip shows
-    ``VSM`` while :meth:`AdvancedRenderTab.inert_reason`, the accessible description and
-    ``arpInert`` carry the table's sentence exactly as written.  A wash at this join site would have
-    to be repeated at every other ``tip`` call, and it would split the assertions in
+    ``VSM`` while :meth:`AdvancedRenderTab.inert_reason` and the ``arpInert`` property carry the
+    table's sentence exactly as written.  The accessible description a screen reader speaks takes a
+    third road -- :func:`arp_strings.display_sentence` at :meth:`AdvancedRenderTab._mark_row` -- so
+    it reads the washed words the tooltip does, minus the ceiling.  A wash at this join site would
+    have to be repeated at every other ``tip`` call, and it would split the assertions in
     ``tests/test_advrender_panel.py``, which derive a tooltip's expected head from the raw reason.
 
 
@@ -576,8 +578,6 @@ def row_section(heading: str = "", title: str = "") -> str:
 # slider is really asking -- "will the picture change" -- for the cases the gate table cannot see.
 # It lives here rather than in ``params.py`` for two reasons: that file's copy is frozen for this
 # round, and three of the four cases are not switch states at all, so no gate could carry them.
-# Every verdict here is a pair -- the sentence the row speaks and the clause the summary line prints
-# -- plus the one switch the sentence blames, which is what a click on the name column jumps to.
 
 # It lives here rather than in ``params.py`` because none of the three cases left is a switch state a
 # gate could carry: two are facts about the uniform table and about a composition rule, and the third
@@ -1175,7 +1175,8 @@ class _Row(object):
         #: when it is set the row is NOT dimmed, because nothing here is switched off.  Also on the
         #: row's widget as ``property("arpQuiet")``.
         self.quiet = ""
-        #: The same fact as the summary line prints it, which is shorter than the tooltip's.
+        #: The quiet sentence's short form, cached so :meth:`AdvancedRenderTab._mark_row`'s change
+        #: test can skip a mark whose words did not move; nothing prints it any more.
         self.quiet_clause = ""
         #: The switch the quiet sentence blames, and what a click on a quiet row's name jumps to.
         #: "" for the quiet cases that name no switch (no lane, no travel left).
@@ -1314,9 +1315,9 @@ class AdvancedRenderTab(QWidget):
         # The rows are what make this panel wide, and they only exist from the line above, so the
         # width floor is written here and nowhere earlier.  See :meth:`_apply_row_floor`.
         self._apply_row_floor()
-        # ...and that is not the last time it is written.  A heading that folds, a note line that
-        # gains a sentence and a row that is rebuilt in place all change what these rows demand, and
-        # none of them is a show, so the body is asked directly whenever it needs re-laying-out.
+        # ...and that is not the last time it is written.  A heading that folds, a control whose
+        # shown value changes and a row that is rebuilt in place all change what these rows demand,
+        # and none of them is a show, so the body is asked directly whenever it needs re-laying-out.
         self.host.installEventFilter(self)
 
         # The table's defaults are the starting display only for a panel with nothing to ask.  A
@@ -1479,7 +1480,7 @@ class AdvancedRenderTab(QWidget):
             spin.valueChanged.connect(
                 lambda _value=0.0, n=spec.name: self._on_changed(n))
         elif spec.kind == module.COUNT:
-            combo = self._make_combo(spec, "arpCount_", host)
+            combo = self._make_combo(spec, "arpCount_", host, tip)
             for choice in spec.choices:
                 # Display text first, item data second: the text is what the row shows and
                 # the data is what the panel reads back, so the caps lane can only ever touch
@@ -1489,7 +1490,7 @@ class AdvancedRenderTab(QWidget):
             row.combo = combo
             layout.addWidget(combo, 1)
         elif spec.kind == module.MODE:
-            combo = self._make_combo(spec, "arpMode_", host)
+            combo = self._make_combo(spec, "arpMode_", host, tip)
             for choice in spec.choices:
                 # The stored token is the item's data and the caps are its text, which is the pair
                 # 10.113 asks for: ``shadow.mode`` has to read ``PCF`` the way its own heading reads
@@ -1594,7 +1595,7 @@ class AdvancedRenderTab(QWidget):
                 block["rows"].append(name)
         self._row_blocks[name] = tuple(keys)
 
-    def _make_combo(self, spec: Any, prefix: str, parent: QWidget) -> QComboBox:
+    def _make_combo(self, spec: Any, prefix: str, parent: QWidget, tip: str) -> QComboBox:
         """A themed dropdown cut to the row's band.
 
         :func:`atreeviewer.ui.icons.make_combo` is the app's one dropdown -- it paints its own
@@ -1602,13 +1603,17 @@ class AdvancedRenderTab(QWidget):
         22 px instead of 36: the sheet's ``min-height`` plus 6 px of padding per side is a floor
         ``setFixedHeight`` cannot push through, measured at 36 px tall however the widget is told.
         The drop-down's own 16 px cell is left alone, so the arrow keeps the rect it is drawn from.
+
+        ``tip`` is the row's folded sentence, computed once in :meth:`_add_row`; the label is folded
+        behind it rather than set beside it, so a fallback tooltip takes the same ceiling as a real
+        one.  The accessible name is not set here either: both callers overwrite it with
+        :func:`accessible_row_name` once the items are on and the row knows its block.
         """
         combo = icons.make_combo(parent)
         combo.setObjectName(prefix + ascii_slug(spec.name))
         combo.setStyleSheet(_COMBO_QSS)
         combo.setFixedHeight(ROW_BAND_H)
-        combo.setToolTip(arp_strings.tip(spec.hint) or spec.label)
-        combo.setAccessibleName(spec.label)
+        combo.setToolTip(arp_strings.tip(tip or spec.label))
         combo.currentIndexChanged.connect(lambda _index=0, n=spec.name: self._on_changed(n))
         return combo
 
@@ -1703,9 +1708,12 @@ class AdvancedRenderTab(QWidget):
 
         :meth:`atreeviewer.ui.arp_sections.SectionHeader.set_expanded` is the quiet door, which is
         what a programmatic fold wants: a panel opening the section a click asked for is not the
-        user pressing the heading, and it must not arrive back as a second toggle.  A subsection
-        cannot be shown while its section is shut, so the body's visibility is asked through
-        :meth:`QWidget.isVisibleTo` rather than asserted from the flag.
+        user pressing the heading, and it must not arrive back as a second toggle.  The body is then
+        shown or hidden straight from the flag, and the state is recorded in :data:`_FOLD_MEMORY` so
+        a panel rebuilt after a close comes back the way it was left.  What comes back is not that
+        flag but :meth:`section_is_open`, which reads the header and walks the parent chain: a
+        subsection opened while the section above it is shut answers ``False``, because its rows are
+        still not on screen no matter how this call left its own body.
         """
         block = self._sections.get(tuple(key))
         if block is None:
@@ -1884,8 +1892,8 @@ class AdvancedRenderTab(QWidget):
         Only the gate lane is allowed to dim the name, and only the gate lane writes ``arpInert``,
         ``arpGate`` and the row's count of dependents: those four are the shipped vocabulary, and a
         reader that counts them must keep counting the same thing.  The quiet lane therefore lands on
-        its own property, :meth:`AdvancedRenderTab.is_quiet` and the summary line, plus the tooltip and
-        the spoken description, which a row has to share -- one row, one sentence, gate first.
+        its own property and :meth:`AdvancedRenderTab.is_quiet`, plus the tooltip and the spoken
+        description, which a row has to share -- one row, one sentence, gate first.
         """
         if (row.inert == reason and row.gate == gate and row.quiet == quiet
                 and row.quiet_clause == clause and row.witness == witness):
@@ -2503,8 +2511,9 @@ class AdvancedRenderTab(QWidget):
         silence is the reported defect, and CONTRACT.md 10.116 is the ruling that closes it.
 
         The number is read off the widgets rather than written in here.  It is the body's own
-        ``minimumSizeHint`` -- the widest row the panel holds at this moment, plus whichever note
-        line is showing -- beside what the frame and the vertical bar take away from the viewport.
+        ``minimumSizeHint`` -- the widest row the panel holds at this moment, and nothing beyond the
+        rows, since no note line runs under them any more (ruling 10.113) -- beside what the frame
+        and the vertical bar take away from the viewport.
         Writing a literal instead would be wrong twice over: a table row that gets narrower (the
         direction field, a folded section) has to lower the floor with it, and a wider one has to
         raise it, or the panel clips itself again while still believing it promised otherwise.
@@ -2573,9 +2582,9 @@ class AdvancedRenderTab(QWidget):
         and the panel is left standing in a container that still holds the room the rows it just
         stopped showing asked for -- and the same gap the other way round when an unfold brings wider
         rows back with no show event to re-read them.  Every route into either state ends at this one
-        Qt event, so a single filter on the body covers the folds, the note lines, a rebuilt row and
-        any change of shape added hereafter, which is why this is a layout hook rather than a call
-        site in each of them.
+        Qt event, so a single filter on the body covers the folds, a rebuilt row and any change of
+        shape added hereafter, which is why this is a layout hook rather than a call site in each of
+        them.
 
         The layout is activated before the figure is read because a filter runs *ahead* of the default
         handler, and an unactivated layout is one still answering with the old minimums.  Writing a
@@ -2605,9 +2614,11 @@ class AdvancedRenderTab(QWidget):
         while it was away has to be picked up on the way back in.  The read is one door
         call per show, not a poll, and a session with nothing to say leaves the rows alone.
 
-        The width floor is re-read after that call and not before: the sync can show the gate or the
-        quiet line, and either one is a label inside the body whose text is part of what the panel has
-        to be wide enough to paint (:meth:`row_floor_width`).
+        The width floor is re-read after that call and not before: the sync writes the session's
+        values onto the controls, and a control can wear different words after it than it wore
+        before -- a spin box's digits, a combo's item -- which are part of what the panel has to be
+        wide enough to paint (:meth:`row_floor_width`).  No line is added or taken away under the
+        rows; the floor moves with what the rows themselves are made to show.
         """
         super().showEvent(event)
         if self._disposed:

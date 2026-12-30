@@ -244,8 +244,10 @@ def display_sentence(text: Any) -> str:
     read back from one: :func:`tip` bounds a row's own sentence, :func:`compose_tip` bounds a verdict
     plus that sentence, and :mod:`.advanced_render` hands both straight to Qt, so a caller-side wash
     has three call sites to remember and the tests derive their expectations from these functions.
-    :func:`params.gate_reason` keeps answering with the lowercase token, and so do the accessible
-    description and the ``arpInert`` property, which carry the table's sentence verbatim.
+    :func:`params.gate_reason` keeps answering with the lowercase token, and so does the ``arpInert``
+    property, which carries the table's sentence verbatim; the panel's accessible description is this
+    function's own output (:meth:`.advanced_render.AdvancedRenderTab._mark_row`), so a reader hears
+    the washed words.
 
     Idempotent, and bounded by nothing -- this fixes what a sentence *says*, :func:`tip` fixes how
     long it is, and a caller that wants both asks for them in that order.
