@@ -473,8 +473,17 @@ def install_show_witness(app):
     installing this one after ``install_never_map`` puts it first.  Nothing is changed here: each
     request gets its class, whether a platform window existed, and whether that window said it was
     visible.
+
+    Idempotent the way ``install_never_map`` is, because the ``QApplication`` is process-wide: a
+    second call returns the witness already on instead of stacking a second filter -- a pile that
+    would record every ``Show`` twice and that ``uninstall_show_witness``, which takes off the one
+    filter the attribute owns, could never strip back down to none.
     """
     from PySide6 import QtCore, QtWidgets
+
+    existing = getattr(app, "_arp_show_witness", None)
+    if existing is not None:
+        return existing
 
     class _Witness(QtCore.QObject):
         def __init__(self):

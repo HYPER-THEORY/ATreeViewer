@@ -9517,6 +9517,10 @@ unmapped 顶层停在副屏 `DELL U2412M`（DPR 1.0），四块面板按出厂�
   `ground.color` / `light.color` / `light.ambient` 的 `minimumSizeHint().width()` 都是 432，
   地板就从这一格推出来，所以阈值与 demand 恰好同值仍然是"刚好放得下"。旧版本节说"最宽的一行
   是 `light.dir`，614 px"，两头都随 dev8 的矢量改造与地板一起作废：`light.dir` 今天答 425。
+  撞名警示：`atreeviewer/ui/dock_manager.py` 的 `MIN_VIEWPORT_W = MIN_COLUMN_W`（360，dock 布局
+  里 3D 视口帧自己守的最小宽度地板）是另一个量，与本条认证用的"面板视口体最宽一行允许的体宽
+  阈值"（432）只是同名——本节与 `tests/test_arp_ui_rules.py` 钉的是 432 这个，360 那个由
+  dock_manager 的源内注释自行推导，两边各改各的，谁也不随谁动。
 - `MIN_WINDOW_W = 828`（10.116 之前是 743）：面板要更多宽度时最先动的不是行而是窗口边框，
   所以这一条单独钉住。本树四块面板同开、窗口压到它自己肯受的最小值，读到的就是
   `window.minimumSizeHint()` 828x302，其中 ARP dock 占 468。抬号的授权来自 10.116（见第五段），
@@ -9667,13 +9671,16 @@ wheel-safe 子类（override `wheelEvent` 调 `ignore()`，再落一个 `Qt.Stro
 `test_ui_docks.py` 的活树巡走都原样在跑。
 
 **门禁自查。** 本节改的是 `docs/CONTRACT.md` 与 `tests/test_arp_ui_rules.py`，一行产品代码都没
-动。仪器自己跑一遍：`py -3.11 tests/selftest.py --suite test_arp_ui_rules --budget 300` 仍是
-47 例，本树报 `TOTAL 50 pass, 0 fail, 0 error, 2 skip (2 blocked)`——那 2 条 blocked 就是第四段
-账表里的 `numeric-size` 与 `wheel`（旧版本节的"41 pass / 6 blocked-skip"是账还没清时的读数）；
-相邻三套同过（`test_static_checks`、`test_advrender_panel`、`test_static_rules` 合跑
-201 pass / 0 fail / 0 skip，旧版本节的"183 pass / 4 skip"里那 4 条既有跳已经随上游落地清空）。
-按 10.93 跑 `py tools/_rename.py --gate`：这道门禁随对外文案实时漂移，本文件不替它抄快照——
-10.100 已经写明要哪一头的数就自己读判决行，本树这一遍报"93 句离开 / 655 句到达 / 24 个文件"，
+动。仪器自己跑一遍，读数 measured on `1f95bff`：`py -3.11 tests/selftest.py --suite ui_rules
+--budget 300 --quiet` 报 `TOTAL 56 pass, 0 fail, 0 error, 0 skip (0 blocked)`——其中本节仪器自己的
+51 例全过（TOTAL 里的另 5 项是运行的演示步），第四段账表里的 `numeric-size` 与 `wheel` 两条
+blocked 已随账表的离场记录清账，不再有 blocked（旧版本节的"TOTAL 50 pass / 2 skip (2 blocked)"
+与再早的"41 pass / 6 blocked-skip"都是账还没清时的读数）；相邻三套同过（`test_static_checks` 19、
+`test_advrender_panel` 115 含 1 跳、`test_static_rules` 74，合跑 `TOTAL 213 pass, 0 fail, 0 error,
+1 skip (0 blocked)`，旧版本节的"201 pass / 0 fail / 0 skip"与再早的"183 pass / 4 skip"都是账
+清空前的读数）。按 10.93 跑 `py tools/_rename.py --gate`：这道门禁随对外文案实时漂移，本文件不替
+它抄快照——10.100 已经写明要哪一头的数就自己读判决行，本树这一遍报"95 句离开 / 655 句到达 /
+24 个文件"，
 红的是未签的漂移而不是档案过期；`tests/test_model_strings.py` 60 例全过，
 `FROZEN_FINGERPRINT` 仍是 `fe5c0f5795d7c22d`，所以 10.98 的再冻结不需要随本节落地。
 

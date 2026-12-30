@@ -300,7 +300,8 @@ class _PanelCase(unittest.TestCase):
     def needs_on(self, *keys: str) -> str:
         """The reason the table writes for a row that waits on switches coming up."""
         named = [params.label(key) for key in keys]
-        joined = named[0] if len(named) == 1 else ", ".join(named[:-1]) + " or " + named[-1]
+        listed = named[0] if len(named) == 1 else ", ".join(named[:-1]) + " or " + named[-1]
+        joined = listed if len(named) == 1 else "one of " + listed
         return params.GATE_PREFIX + joined + " is turned on"
 
     def needs_off(self, key: str) -> str:
@@ -1420,7 +1421,7 @@ class TestInertRowsSayWhy(_PanelCase):
                                                 "dfao.enable": False, "contact.enable": False})
         reason = tab.inert_reason("ground.ao")
         self.assertEqual(
-            "Works only when Enable GTAO, Enable DFAO or Enable Contact is turned on", reason)
+            "Works only when one of Enable GTAO, Enable DFAO or Enable Contact is turned on", reason)
         self.assertEqual(self.needs_on(*params.GROUND_AO_TERMS), reason)
         self.assertEqual("gtao.enable", tab.gate_of("ground.ao"))
         for key in params.GROUND_AO_TERMS:
