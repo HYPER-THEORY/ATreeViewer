@@ -9142,8 +9142,15 @@ class TestThemedIcons(unittest.TestCase):
         the sheet from being "fixed" by dropping the whole subcontrol.
         """
         qss = theme_module.build_qss()
-        for absent in ("down-arrow", "titlebar-close-icon", "titlebar-normal-icon"):
+        # The combo's own arrow is what this guard was written for, so it is what stays named:
+        # a sheet that asks Qt for that glyph puts a platform pixmap back over the drawn one.
+        # The spin boxes size an arrow box and deliberately leave it empty for the widget to
+        # paint, so naming the subcontrol is not the offence -- naming a file is, which is the
+        # half that generalizes: 10.32 forbids an asset directory, so no rule may reach one.
+        for absent in ("QComboBox::down-arrow", "QComboBox::up-arrow",
+                       "titlebar-close-icon", "titlebar-normal-icon"):
             self.assertNotIn(absent, qss)
+        self.assertNotIn("url(", qss, "the sheet reaches for an asset file")
         # The triangle used to be built out of three borders, two of them transparent.  The
         # dock button box still carries an honest "border: 1px solid transparent", so the
         # signature has to be the side border with a width, not the word transparent.
