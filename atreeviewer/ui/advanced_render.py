@@ -259,23 +259,29 @@ SPIN_STRIP_W = 15
 #: component at the axis bound -- ``-16.000``, 40 px of Segoe UI 12 at the shipped metrics, plus
 #: 4 of padding and 2 of frame -- and 56 leaves room for the caret and a selection.
 AXIS_FIELD_W = 56
-#: A float row's field, which keeps its own buttons and so pays for them: 15 px of arrows inside
-#: a 1 px frame.  124 is not an opinion, it is the widest ``sizeHint`` any float row on the
-#: shipped table asks for: measured on the merged tree on the secondary screen at DPR 1.0, the 28
-#: float rows want 106 (one place), 112 (two), 118 (three) and 124 (four -- ``ground.offset`` and
-#: ``shadow.vsm_min_variance``), so the pin is the table's own ceiling and no row is pinned below
-#: what it wants.  Pinned narrower the box stops being one measure again; pinned wider it buys
-#: nothing -- the widest string any float row can print is 35 px against a 97 px line edit, and
-#: ``-16.000`` at three places (40 px) or five (53 px) still fits with 44 px to spare.
+#: A float row's field, which keeps its own buttons and so pays for them: a 23 px button column
+#: inside a 1 px frame.  124 is not an opinion, it is the widest ``sizeHint`` any float row on the
+#: shipped table asks for: measured on the merged tree, laid out in a shown tab on the secondary
+#: screen at DPR 1.0, the 28 float rows want 105 (2 rows), 111 (15), 118 (9) and 124 (2 --
+#: ``ground.offset`` and ``shadow.vsm_min_variance``, both four places), so the pin is the table's
+#: own ceiling and no row is pinned below what it wants.  Pinned narrower the box stops being one
+#: measure again; pinned wider it buys nothing -- the widest string any float row can print is
+#: 35 px against a 97 px line edit, and ``-16.000`` at three places (40 px) or five (53 px) still
+#: fits with 44 px to spare.
 #:
 #: The earlier claim that this number copies the colour row's component box is gone with its
 #: evidence: ``arp-ui-labels`` pinned 133 as "the shipped colour row's component-box minimum",
 #: but that box measured 120 px on its own branch, and after the colour row became a
 #: :class:`_VectorField` its component box is :data:`AXIS_FIELD_W` -- 56 px.  There is no 133 px
-#: box on this panel to match.  What defect 7 actually asks for is one width for every numeric box
-#: and one right edge for every row, and both are properties of this layout rather than of this
-#: number: the field is right aligned against the reset mark, so its frame ends where the colour
-#: and direction frames end (418 px at the 420 px panel) whatever it is pinned to.
+#: box on this panel to match.  What defect 7 asks for is one right edge for every numeric box, and
+#: this panel has it as a property of the layout rather than of this number: the field is right
+#: aligned against the reset mark, so its frame ends where the colour and direction frames end --
+#: row-local 406, tab 418 at the 420 px panel -- whatever it is pinned to, and the same holds at
+#: 473.  Pinning the box to the colour frame's full 185 px would buy the literal "equals the colour
+#: box" reading and cost a 158 px line edit for a five-character number, and it would still leave
+#: the digits where they are: the float row's digits end at local 384 against the Z column's 390
+#: because the spin carries its own arrows, and no width moves that -- only a buttonless field
+#: sharing the vector rows' strip would, which is a widget model, not a number.
 NUM_FIELD_W = 124
 #: The scoped sheets.  ``theme.py``'s ``QAbstractSpinBox { padding: 6px; min-height: 22px }`` is
 #: right for a field standing on its own and ruinous for a cell inside a composite: 6 px of
