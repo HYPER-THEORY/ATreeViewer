@@ -1122,6 +1122,115 @@ class TestDockManager(unittest.TestCase):
         self.assertEqual(ascii_slug("Vi/ew 2"), "Vi_ew_2")
         self.assertEqual(ascii_slug("###", "panel"), "panel")
 
+    def test_rebuilt_arrangement_retires_stale_tab_bars(self):
+        # Regression (shell acceptance): ``apply_layout_mode`` detaches every dock and re-adds
+        # it, and Qt drops the old group's tab bar out of its cache *without hiding it*.  The
+        # leftover bar keeps its last geometry and its old tab list, so it paints an empty
+        # rounded box wherever the new arrangement puts a panel, and it stays there through
+        # every later resize because nothing owns it any more.  In the shipped shell the box
+        # landed on the Advanced Render panel's left edge.
+        self._add(("A", "B"))
+        _settle(60)
+        self.docks.add_tab("kind", "C", _content("C"), tab_id="C")
+        _pump(10)
+        _settle(60)
+        bars = [bar for bar in self.window.findChildren(QTabBar)
+                if str(bar.metaObject().className()) == "QMainWindowTabBar"]
+        shown = [bar for bar in bars if bar.isVisible() and bar.count() > 1]
+        self.assertEqual(len(shown), 1,
+                         "stale tab bars left visible: {0}".format(
+                             [[bar.tabText(i) for i in range(bar.count())]
+                              for bar in bars if bar.isVisible()]))
+        self.assertEqual([shown[0].tabText(i) for i in range(shown[0].count())],
+                         ["A", "B", "C"])
+        # And the rebuild must not have taken the working strip with it: raising a tab still
+        # moves the bar's current index, which is the only thing a user can switch panels by.
+        shown[0].setCurrentIndex(1)
+        _pump(6)
+        self.assertEqual(shown[0].currentIndex(), 1)
+
+    def test_closing_a_tab_leaves_no_phantom_strip(self):
+        # Companion gate.  Closing a tab rebuilds everything, and Qt dissolves the closing
+        # group's bar along with it: without the retire, the bar the panel had *before* the
+        # closed dock joined it stays visible with a geometry nothing will ever move again,
+        # so after the next resize the shell carries both a live strip and a phantom one.
+        # The rebuild leaves the group without a visible strip until the next polish -- that
+        # pre-dates this fix and is not what this gate asks -- but the phantom must go.
+        self._add(("A", "B", "C"))
+        _settle(60)
+        self.docks.close_tab("C")
+        _pump(10)
+        _settle(60)
+        self.window.resize(1100, 760)
+        _pump(10)
+        _settle(60)
+        bars = [bar for bar in self.window.findChildren(QTabBar)
+                if str(bar.metaObject().className()) == "QMainWindowTabBar"]
+        shown = [[bar.tabText(i) for i in range(bar.count())]
+                 for bar in bars if bar.isVisible() and bar.count() > 1]
+        self.assertEqual(shown, [["A", "B"]],
+                         "after a close, the only strip is the survivors' own: {0}".format(shown))
+
+    def test_rebuild_with_a_hidden_tab_keeps_a_strip(self):
+        # The rebuild happens while a tab is dismissed, so the group's title list the bars
+        # were built from is not the list the next arrangement shows.  Whatever Qt left
+        # behind, at least one strip the survivors can use must stay on screen.
+        self._add(("A", "B", "C"))
+        _settle(60)
+        self.docks.set_tab_visible("B", False)
+        self.docks.apply_layout_mode("tabs")
+        _pump(10)
+        _settle(60)
+        bars = [bar for bar in self.window.findChildren(QTabBar)
+                if str(bar.metaObject().className()) == "QMainWindowTabBar"]
+        shown = [bar for bar in bars if bar.isVisible() and bar.count() > 1]
+        self.assertTrue(shown, "a rebuild beside a hidden tab must keep a usable strip")
+        lists = [[bar.tabText(i) for i in range(bar.count())] for bar in shown]
+        self.assertIn(["A", "C"], lists,
+                      "no visible strip shows the surviving tabs: {0}".format(lists))
+
+    def test_tab_visibility_round_trip_retires_the_stale_strip(self):
+        # Showing a tab back does not rebuild the arrangement, so without the trailing retire
+        # the strip of the two-tab era stays visible next to the live one and keeps the
+        # geometry of a group that no longer exists -- the stray box again, one round trip
+        # later than the add-tab case.
+        self._add(("A", "B", "C"))
+        _settle(60)
+        self.docks.set_tab_visible("B", False)
+        self.docks.apply_layout_mode("tabs")
+        _pump(10)
+        _settle(60)
+        self.docks.set_tab_visible("B", True)
+        _pump(10)
+        _settle(120)
+        bars = [bar for bar in self.window.findChildren(QTabBar)
+                if str(bar.metaObject().className()) == "QMainWindowTabBar"]
+        shown = [[bar.tabText(i) for i in range(bar.count())]
+                 for bar in bars if bar.isVisible() and bar.count() > 1]
+        self.assertEqual(shown, [["A", "B", "C"]],
+                         "the two-tab strip outlived its group: {0}".format(shown))
+
+    def test_duplicate_strip_strays_no_more_after_a_resize(self):
+        # The retire runs at a rebuild, where the stale strip of the old group still sits
+        # exactly on the live one and nothing can tell them apart.  They part when the window
+        # moves -- the live strip follows the group, the stale one keeps the old geometry --
+        # and the trailing retire of that resize is what finally catches it.
+        self._add(("A", "B", "C"))
+        _settle(60)
+        self.docks.set_tab_visible("B", False)
+        self.docks.apply_layout_mode("tabs")
+        _pump(10)
+        _settle(60)
+        self.window.resize(1100, 760)
+        _pump(10)
+        _settle(120)
+        bars = [bar for bar in self.window.findChildren(QTabBar)
+                if str(bar.metaObject().className()) == "QMainWindowTabBar"]
+        shown = [[bar.tabText(i) for i in range(bar.count())]
+                 for bar in bars if bar.isVisible() and bar.count() > 1]
+        self.assertEqual(shown, [["A", "C"]],
+                         "a strip that stopped following its group stayed visible: {0}".format(shown))
+
 
 # ---------------------------------------------------------------------------
 # the width floor a scrolling panel hides (ruling 10.116)

@@ -40,8 +40,10 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from PySide6.QtCore import QByteArray, QEvent, QObject, QSettings, Qt, QTimer, Signal
-from PySide6.QtWidgets import QDockWidget, QMainWindow, QScrollArea, QWidget
+from PySide6.QtCore import (
+    QByteArray, QEvent, QObject, QPoint, QSettings, Qt, QTimer, Signal,
+)
+from PySide6.QtWidgets import QDockWidget, QMainWindow, QScrollArea, QTabBar, QWidget
 
 from . import icons
 
@@ -405,6 +407,13 @@ class DockManager(QObject):
         self._settle_balance.setSingleShot(True)
         self._settle_balance.setInterval(SETTLE_MS)
         self._settle_balance.timeout.connect(self._rebalance)
+        #: The same trailing edge for the tab strips: showing or hiding a dock makes Qt move
+        #: titles on and off the group's bar, so a strip retired for the *previous* group only
+        #: becomes identifiable once this settle has let the change land.
+        self._retire_bars = QTimer(self)
+        self._retire_bars.setSingleShot(True)
+        self._retire_bars.setInterval(SETTLE_MS)
+        self._retire_bars.timeout.connect(self._retire_tab_bars)
         main_window.setDockNestingEnabled(True)
         # No central widget means the dock areas own the full client rect.
         main_window.setCentralWidget(None)
@@ -637,6 +646,7 @@ class DockManager(QObject):
         # itself either way; asking is what keeps the recorded split and the screen agreeing, which
         # is what stops the next :meth:`_rebalance` reporting a refusal it did not cause.
         self._settle_balance.start()
+        self._retire_bars.start()
         self.record_arrangement()
 
     def toggle_tab(self, tab_id: str) -> None:
@@ -777,9 +787,80 @@ class DockManager(QObject):
             if len(heads) > 1:
                 # The frame is the wider half of the pair, not one of two equal strips.
                 self._balance(heads, Qt.Horizontal, sizes=self._frame_shares)
+            self._retire_tab_bars()
         if persist:
             self.record_arrangement()
         return self._mode
+
+    def _retire_tab_bars(self) -> None:
+        """Hide the tab strips that belong to no group of the arrangement just built.
+
+        ``removeDockWidget`` takes a dock group's ``QMainWindowTabBar`` out of the layout's cache
+        without hiding it, and the re-add builds a fresh bar for the group it lands in.  The
+        leftover keeps its last geometry and its old tab list, so it paints an empty rounded box
+        wherever the new arrangement puts a panel, and it stays there through every later resize
+        because nothing owns it any more.  Measured in the shipped shell: adding the ARP panel
+        left a two-tab bar at ``(807, 742, 473, 37)`` while the live three-tab bar went to
+        ``(360, 562, 468, 37)`` when the window reached 828x620 -- the stale one outside the
+        window, still visible, still painted over the panel's left edge.
+
+        Bars a live group claims are kept, with one exception: when two visible bars claim the
+        same group, the one not drawn against the group's dock area is a leftover of an
+        arrangement gone by and is retired too.  The strip is the only way a user switches a
+        tabbed panel, so nothing here may take a group's only strip away -- which is what an
+        earlier version of this method did to the close-tab path, hiding the bar Qt had reused
+        for the survivors because a newer one existed.
+        """
+        groups = set()
+        seen = set()
+        heads: List[Tuple[Tuple[str, ...], TabPanel]] = []
+        claims: Dict[Tuple[str, ...], List[QTabBar]] = {}
+        hidden = self._hidden
+        for tab_id, panel in self._panels.items():
+            if tab_id in hidden:
+                continue
+            mates = [d for d in self._window.tabifiedDockWidgets(panel)
+                     if d is not panel and getattr(d, "tab_id", None) not in hidden]
+            members = frozenset([id(panel)] + [id(d) for d in mates])
+            if members in seen:
+                continue  # the same group, reached from another one of its docks
+            seen.add(members)
+            titles = tuple(sorted([str(d.windowTitle()) for d in mates]
+                                  + [str(panel.windowTitle())]))
+            groups.add(titles)
+            heads.append((titles, panel))
+        for bar in self._window.findChildren(QTabBar):
+            if str(bar.metaObject().className()) != "QMainWindowTabBar":
+                continue
+            if not bar.isVisible():
+                continue
+            titles = tuple(sorted(bar.tabText(i) for i in range(bar.count())))
+            if titles not in groups:
+                bar.hide()
+                continue
+            claims.setdefault(titles, []).append(bar)
+        # Two bars can claim the same group: a rebuild beside a hidden tab leaves the strip of
+        # the old group beside the strip of the new one, with identical tab lists, and at that
+        # moment they even coincide.  They part at the next resize -- the bar the layout drew
+        # moves with the group's dock area, the leftover keeps the geometry of an arrangement
+        # gone by -- so the claimant that is *not* against its group's dock area is the one to
+        # retire, and when they still coincide nothing can be told apart and both stay.
+        for titles, claimants in claims.items():
+            if len(claimants) < 2:
+                continue
+            anchors = [panel for key, panel in heads if key == titles]
+            if len(anchors) != 1:
+                continue  # two live groups carry the same titles: whose is whose is unknowable
+            dock = anchors[0].mapTo(self._window, QPoint(0, 0))
+            bottom = dock.y() + anchors[0].height()
+            for bar in claimants:
+                pos = bar.mapTo(self._window, QPoint(0, 0))
+                same_x = abs(pos.x() - dock.x()) <= 2
+                against = (same_x
+                           and (abs(pos.y() + bar.height() - dock.y()) <= 2
+                                or abs(pos.y() - bottom) <= 2))
+                if not against:
+                    bar.hide()
 
     def _arrange_group(self, panels: List[TabPanel]) -> None:
         if self._mode == "tabs":
@@ -1835,8 +1916,10 @@ class DockManager(QObject):
             if obj is self._window:
                 self._geometry_stale = True
                 self._settle_balance.start()
+                self._retire_bars.start()
             elif isinstance(obj, TabPanel) and not self._rebalancing:
                 self._settle_balance.start()
+                self._retire_bars.start()
         except Exception:  # pragma: no cover - deleted host window
             return False
         return False
