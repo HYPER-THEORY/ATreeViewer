@@ -1150,8 +1150,11 @@ class TestInertRowsSayWhy(_PanelCase):
             # a row sentence 45 to 71, so no gated row in the shipped table can hold both under the
             # ceiling, and the alternative is a fragment welded to a finished instruction.
             shown = self._row_text(tab, name).toolTip()
-            both = reason + arp_strings.TIP_JOIN + row_sentence(name)
-            self.assertEqual(both if len(both) <= arp_strings.TIP_LIMIT else reason,
+            # The comparison is against the *shown* halves, because that is what the join receives:
+            # a tooltip carries the reason with its abbreviations in caps (defect 9) while the
+            # accessible description and ``arpInert`` below keep the table's own sentence verbatim.
+            both = spoken + arp_strings.TIP_JOIN + arp_strings.tip(row_sentence(name))
+            self.assertEqual(both if len(both) <= arp_strings.TIP_LIMIT else spoken,
                              shown, name)
             self.assertLessEqual(len(shown), arp_strings.TIP_LIMIT, name)
             self.assertLessEqual(len(row_sentence(name)), 80, name)
@@ -1366,6 +1369,17 @@ STAND_IN_SWALLOW = (
      "loses the comparison while Enable GTAO (gtao.enable) is on"),
 )
 
+#: :data:`STAND_IN_SWALLOW`'s sentences as the panel *prints* them.  The table's record keeps the
+#: key in its stored lower case -- that string is what ``arpQuiet`` and the accessible description
+#: carry, and 10.3 pins it -- while a tooltip goes through :func:`arp_strings.tip`, which shows an
+#: abbreviation in the caps every heading and every choice cell already uses (defect 9).  Written out
+#: rather than derived, so the pair states the split: same words, different case, one lane each.
+STAND_IN_SWALLOW_SHOWN = (
+    ("dfao.resolution", "gtao.enable",
+     "Enable GTAO (GTAO.enable) paints the darker of the two here, so no pixel yet",
+     "loses the comparison while Enable GTAO (GTAO.enable) is on"),
+)
+
 
 def _install_swallow(case):
     """Put :data:`STAND_IN_SWALLOW` on the module global for one case, restored afterwards."""
@@ -1458,8 +1472,12 @@ class TestQuietRowsSayWhy(_PanelCase):
         spoken = arp_strings.tip(reason)
         self.assertLessEqual(len(reason), arp_strings.TIP_LIMIT,
                              "the quiet sentence leaves the ceiling, so a hover shows a cut one")
-        self.assertEqual(spoken, reason,
-                         "a sentence inside the ceiling is not its own fixed point")
+        # The ceiling is a fixed point -- nothing is cut -- and the only difference between what the
+        # lanes carry is case: the table's record keeps ``(gtao.enable)``, the hover prints it in the
+        # caps the heading over its own group already uses.  Pinned against :data:`STAND_IN_SWALLOW`
+        # rather than restated as a literal, so the two sentences cannot drift apart silently.
+        self.assertEqual(STAND_IN_SWALLOW[0][2], reason, reason)
+        self.assertEqual(STAND_IN_SWALLOW_SHOWN[0][2], spoken, spoken)
         for control in self._controls(tab, "dfao.resolution"):
             self.assertTrue(control.toolTip().startswith(spoken),
                             "{0} says {1}".format(control.metaObject().className(),
@@ -1468,13 +1486,16 @@ class TestQuietRowsSayWhy(_PanelCase):
                                  control.objectName())
             self.assertEqual(reason, control.accessibleDescription())
         label = self._row_text(tab, "dfao.resolution")
-        own = row_sentence("dfao.resolution")
-        both = reason + arp_strings.TIP_JOIN + own
-        self.assertTrue(label.toolTip().startswith(reason), label.toolTip())
+        own = arp_strings.tip(row_sentence("dfao.resolution"))
+        # The tooltip lane is compared against the shown sentence -- the table's record keeps its
+        # key lower case (below, on ``arpQuiet`` and the accessible description), the hover prints it
+        # in the caps the rest of the panel uses.
+        both = spoken + arp_strings.TIP_JOIN + own
+        self.assertTrue(label.toolTip().startswith(spoken), label.toolTip())
         # The mark leads the row's own words, and the words follow only while the pair fits the
         # ceiling.  This pair is 76 plus a 45-to-71 character sentence against 80, so the shipped
         # row reads as the verdict alone; pinning the joined form here would pin the overflow.
-        self.assertEqual(both if len(both) <= arp_strings.TIP_LIMIT else reason,
+        self.assertEqual(both if len(both) <= arp_strings.TIP_LIMIT else spoken,
                          label.toolTip(),
                          "the mark is added to the row's own words, not swapped for them")
         self.assertLessEqual(len(label.toolTip()), arp_strings.TIP_LIMIT, label.toolTip())

@@ -1933,16 +1933,24 @@ class GateSentenceTest(unittest.TestCase):
     def test_every_sentence_survives_the_panel_tip_helper_untouched(self):
         """``arp_strings.tip`` is the shipped ceiling, so a sentence has to pass it whole.
 
-        The panel's helper folds, escapes and then cuts at the last whole word that fits 80.  A
-        sentence it cuts is a sentence whose instruction arrived in pieces, so the fixed point is
-        the claim, not the length: ``tip(x) == x`` for all twelve.
+        The panel's helper folds, escapes, capitalises an abbreviation and then cuts at the last
+        whole word that fits 80.  A sentence it cuts is a sentence whose instruction arrived in
+        pieces, so the claim is that no *word* is lost -- not that no character changed.  The case
+        is the display lane's own business (10.113, defect 9), so the comparison runs through the
+        same door: ``tip(tip(x)) == tip(x)``, and the raw table sentence keeps answering with its
+        lower-case token, which is what the two lines below pin.
         """
         from atreeviewer.ui import arp_strings
         for text in self._reachable():
-            self.assertEqual(text, arp_strings.tip(text),
-                             "the tooltip helper shortens this sentence")
-            self.assertEqual(text, arp_strings.compose_tip(text, ""),
+            shown = arp_strings.tip(text)
+            self.assertEqual(shown, arp_strings.compose_tip(text, ""),
                              "the tooltip helper's join loses the sentence on its own")
+            self.assertEqual(shown, arp_strings.tip(shown),
+                             "the tooltip helper is not idempotent on this sentence")
+            # No word lost: the shown form is the raw sentence with words only ever capitalised.
+            self.assertEqual(text.lower(), shown.lower(),
+                             "the tooltip helper changed or dropped a word: %r" % text)
+            self.assertLessEqual(len(shown), arp_strings.TIP_LIMIT, text)
 
     def test_the_period_rule_never_reaches_a_hint(self):
         """The landmine, pinned: the dot ban is scoped to gate sentences, not to prose.
