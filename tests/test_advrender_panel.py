@@ -1457,7 +1457,8 @@ class TestInertRowsSayWhy(_PanelCase):
                 self.assertFalse(widget.toolTip().endswith(" -- "),
                                  "{0} tooltip keeps a dangling separator".format(name))
                 self.assertLessEqual(len(widget.toolTip()), arp_strings.TIP_LIMIT, name)
-                self.assertEqual(reason, widget.accessibleDescription(), name)
+                self.assertEqual(arp_strings.display_sentence(reason),
+                                 widget.accessibleDescription(), name)
             # The name column always has a sentence of its own, so the tooltip opens with the
             # reason and, when the pair fits, carries the row's own one-line sentence after the
             # separator -- the row's sentence, never the model's documentation.  When the pair
@@ -1466,8 +1467,9 @@ class TestInertRowsSayWhy(_PanelCase):
             # ceiling, and the alternative is a fragment welded to a finished instruction.
             shown = self._row_text(tab, name).toolTip()
             # The comparison is against the *shown* halves, because that is what the join receives:
-            # a tooltip carries the reason with its abbreviations in caps (defect 9) while the
-            # accessible description and ``arpInert`` below keep the table's own sentence verbatim.
+            # a tooltip carries the reason with its abbreviations in caps (defect 9) and so does the
+            # accessible description -- the same wash, through ``arp_strings.display_sentence`` --
+            # while ``arpInert`` below keeps the table's own sentence verbatim.
             both = spoken + arp_strings.TIP_JOIN + arp_strings.tip(row_sentence(name))
             self.assertEqual(both if len(both) <= arp_strings.TIP_LIMIT else spoken,
                              shown, name)
@@ -1799,12 +1801,12 @@ class TestQuietRowsSayWhy(_PanelCase):
                                                   control.toolTip()[:60]))
             self.assertLessEqual(len(control.toolTip()), arp_strings.TIP_LIMIT,
                                  control.objectName())
-            self.assertEqual(reason, control.accessibleDescription())
+            self.assertEqual(STAND_IN_SWALLOW_SHOWN[0][2], control.accessibleDescription())
         label = self._row_text(tab, "dfao.resolution")
         own = arp_strings.tip(row_sentence("dfao.resolution"))
         # The tooltip lane is compared against the shown sentence -- the table's record keeps its
-        # key lower case (below, on ``arpQuiet`` and the accessible description), the hover prints it
-        # in the caps the rest of the panel uses.
+        # key lower case (below, on ``arpQuiet``), the hover and the accessible description print
+        # it in the caps the rest of the panel uses.
         both = spoken + arp_strings.TIP_JOIN + own
         self.assertTrue(label.toolTip().startswith(spoken), label.toolTip())
         # The mark leads the row's own words, and the words follow only while the pair fits the
