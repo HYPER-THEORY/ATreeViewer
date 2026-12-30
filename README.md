@@ -866,7 +866,7 @@ facade 命令进控制器；成功之后 `mark_dirty()`，失败时把控制器�
 面板上最常出现的"没生效"不是缺陷，而是行与行的从属：`params.ARP_GATES` 记下每一行等的是哪个开关
 （50 个键里 49 个有上游，只有 `enable` 自己不等别人），`params.gate_reason` 把这张图写成一句人话，
 `AdvancedRenderTab._refresh_gates` 在每次回读之后把当前状态下动不了的行标出来——名字列变暗、每个控件的
-tooltip 用那句话起头、点一下名字列就经 `focus_gate` 滚到并聚焦那个父键，行的下面再给一行整板汇总。
+tooltip 用那句话起头、点一下名字列就经 `focus_gate` 滚到并聚焦那个父键。这三处就是一句门禁说明的全部落点：面板不把成段的说明排在控件之间，也不在行的下面写整板汇总，一个原因只写在它所解释的那一行上。<!-- TODO(arp-ui): tooltip 后半句改取 `ArpParam.hint`（不再取 `spec.description`）；上限与实际短句字串待 arp-ui-params / arp-ui-widgets 落地后回填 -->
 只把 `enable` 拧开、其余留在表里声明的默认，标出来的有 10 行：`ground.color`、`ground.size`、`ground.offset`、
 `ground.shadow`、`ground.ao`、`shadow.blocker`、`shadow.vsm_min_variance`、`shadow.vsm_max_variance`、
 `shadow.vsm_blur`、`smaa.threshold`；按真正出货的默认（`enable` 自己关着）则是 49 行，除 `enable` 以外的
@@ -877,6 +877,10 @@ tooltip 用那句话起头、点一下名字列就经 `focus_gate` 滚到并聚�
 标记每次都由表重算，翻一个父键它的子行就一起亮回来。`tests/test_advrender_panel.py` 用 AST 扫这个文件，
 钉住它一次 `setEnabled` 都没有调用；`tests/test_advrender_params.py` 的 `GateTableTest` 钉住这张图本身，
 包括每个被引用的键都真实存在、每个 mode 门写的取值都在该键的候选里。
+
+这一轮重排只动面板的形制，不动上面那套读法：分组标题是一排可折叠的组头，字取自 `params.GROUP_TITLES`，
+前三组各成一节、其余各节折在 "Render Settings" 之下，构成节与子节的层级；名字列排的是短标签，滑杆是方块
+状的主题色控件，滚轮经过它时不动它。折叠只是不显示，不是不生效——收起的节里的行照样跟随会话的回读。<!-- TODO(arp-ui): 短标签的实际字串（`Enable Advanced Render Pipeline`、`Ground Receives Shadow`、`Shadow Map Resolution` 各缩成什么）、折叠的默认展开态、以及"方块状主题色滑杆"的措辞，待 arp-ui-params / arp-ui-widgets / arp-ui-theme 落地后按真实控件回填 -->
 
 四处报告回答四个不同的问题：
 
@@ -977,7 +981,7 @@ start at half the march distance` 会出现在 notes 里，而 0.01 与 0.07 保
 出货栈里 res 64 对 res 32 动 16,349 个纹素、关掉 GTAO 动 16,748 个，res 128 分别动 16,862 与 17,351 个。旧正文
 那组 32/64/128 的像素差是在累积帧上读的，不能当现值引用。它买到的一直是重建的开销，但现在这份开销买得到画面。
 `ground.size` 同理有个随相机走的天花板：`arp_ground.wgsl` 先丢掉超出 `depth_range.y` 的命中再做落影测试，拟合视角下 16→24 与
-24→40 都动不了一个纹素。
+24→40 都动不了一个纹素。<!-- TODO(arp-ui): 上两行的 `advanced_render.py:376`（`SWALLOWED_ROWS`）是行号引用，面板重排会把它挪位；本段同时假定"每行的活/静"这一层随重排保留、只是不再写成行下方的整板汇总，若 arp-ui-rules 整个撤掉静默车道则这半句要跟着改 -->
 
 盒表里的一个框说的是几何住在哪，不是说框里的空间是实的。`sources._hull_fill` 量一个 draw 的三角形铺开
 的面积（体素行量的是格子的外露面）占它自己 AABB 外壳的多少，DFAO 按这个比例给命中加权，于是 `arp_ao.wgsl` 里一次触碰的答案是
@@ -1155,8 +1159,12 @@ DFAO-on 让 97-99.5% 的体内纹素动了 4.3-10.3 LSB——旧相册"DFAO 眼�
 98.9-100% 的提亮纹素都落在边缘 2 纹素带内，形状贴着轮廓走。良性，记录在此。
 
 参数表是 50 个键，下面这张就是全部，次序取 `params.ARP_PARAMS` 的声明顺序，也就是面板里
-`params.ARP_GROUPS` 那 10 个分组的次序；逐键的一句话在 `arp <key>` 回答的 `param.description`
-里，这里只钉类型、默认与合法取值。`dfao.range` 的读数响应不是单调的：0.03 / 0.25 / 0.5 / 1.0
+`params.ARP_GROUPS` 那 10 个分组的次序；逐键的长说明在 `arp <key>` 回答的 `param.description` 里
+（逐字发出，最长的一条是 `vis.cells` 的 2817 字符），面板每行 tooltip 的后半句取的是同一个 `ArpParam`
+上的短句 `hint`（上限 80 字符），两份文字都只在 `params.py` 写一次，面板不自己造句子。这张表只钉类型、
+默认与合法取值，写的是 `params.format_value` 的形式，也就是存储里的那个小写 token：面板的 mode 组合框把
+候选显示成大写缩写（`pcf` → `PCF`、`vsm` → `VSM`、`aces` → `ACES`），存的与答的仍是下面那一列的小写。
+`dfao.range` 的读数响应不是单调的：0.03 / 0.25 / 0.5 / 1.0
 四档上道均值 0.784 / 0.843 / 0.788 / 0.775、冠层最暗纹素 0.710 / 0.786 / 0.735 / 0.714（tier D
 樱桃、480x480、DFAO 单道、样本钉死），中段偏低是因为加宽的地板从近处的触碰那里拿走权威，快过
 加宽的窗口用命中补回来——量法与机理都记在该键的 `param.description` 里（`arp dfao.range` 的回答）。
@@ -1164,7 +1172,7 @@ DFAO-on 让 97-99.5% 的体内纹素动了 4.3-10.3 LSB——旧相册"DFAO 眼�
 `color` 要三个 0..1 的分量，`direction` 要三个非全零的有限数（归一化发生在打包那一步），
 布尔认 `true/1/on/yes` 与 `false/0/off/no`。十个布尔里 8 个默认为真，其中 5 个是 `*.enable`
 （`shadow`、`contact`、`gtao`、`dfao`、`taa`），`vis.cells` 也默认开（盒子剔除，见上），默认关着的两个是 `enable` 与 `ground.enable`。
-`arp reset <键>` 回到这一列的默认，空着的 `arp reset`、`all`、`*` 回到整张表；把 `enable` 那列复位会把会话开关一起放掉。
+`arp reset <键>` 回到这一列的默认，空着的 `arp reset`、`all`、`*` 回到整张表；把 `enable` 那列复位会把会话开关一起放掉。<!-- TODO(arp-ui): `hint` 的字段名、80 这个上限、以及没点名的候选（`reinhard`、`none`、`pcss`、各 count 取值）在组合框里显示成什么，以 arp-ui-params 落地的 `ArpParam.hint` 与 arp-ui-widgets 落地的组合框委托为准，落地后改成实测字串。取值那一列是机器比对项（`tests/test_static_rules.py:3010-3017` 与 `tests/test_advrender_params.py:ReadmeTableTest` 都拿它比 `params.format_value` / `row.choices`），在 `format_value` 仍答小写之前不要把这里的大写缩写搬进表里 -->
 
 | 键 | 类型 | 默认 | 取值 |
 | --- | --- | --- | --- |

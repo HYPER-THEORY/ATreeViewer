@@ -224,7 +224,7 @@ fixture 缓存在 `cache/selftest/synth` 下，不管缓存和写入器是否还
 是*谁长得像哪一遍*：
 
     __init__.py   包契约与 ARP ABI 版本（dev1）
-    params.py     49 个参数、9 个分组、默认值与区间（dev1）
+    params.py     50 个参数、10 个分组、默认值与区间（dev1）
     abi.py        表里的值 -> arp_abi.wgsl 声明的字节（dev1）
     ids.py        可见性 texel 的四个字与共享的采样序列（dev1）
     loader.py     ARP 自己的 WGSL 读取、拼装与模块缓存（dev1）
@@ -259,7 +259,14 @@ fixture 缓存在 `cache/selftest/synth` 下，不管缓存和写入器是否还
 （`cli/controller.py:HeadlessController.arp_keys` `:2850`）和打包器 `abi.py` 读
 的是同一张表，这张表必须在没有 GPU 也没有 GUI 的机器上照样能回答。每个键名因此只
 在这里写一次，连同默认值、区间与含义：面板从表里派生控件，控制器从表里派生会话状
-态，两边都发明不出一个跟对方不一致的默认值。协议侧的那份副本也被钉住了 --
+态，两边都发明不出一个跟对方不一致的默认值。"含义"在表里是两份文字而不是一份 --
+`ArpParam.description` 由 CLI 的 `arp <key>` 逐字发出，`ArpParam.hint` 是面板每行 tooltip
+排在门禁句子后面的那句短句；两份都住在表里，所以面板撤掉自己写的说明段落与整板汇总之后，它照样
+不持有一句表以外的文案。取值同理：存储、`params.format_value` 与手册列出的都是小写 token（`pcf`、
+`vsm`、`aces`），面板的组合框只是把它们显示成大写缩写（`PCF`、`VSM`、`ACES`），显示层不是第三个权威。
+协议侧的那份副本也被钉住了 --
+<!-- TODO(arp-ui): hint 的实际上限（写作 80 字符）与本段对"面板不再打印成段说明"的描述，待
+     arp-ui-params（字段与上限）和 arp-ui-rules（常驻规矩）落地后按真实常量校正。 -->
 `cli/protocol.py:ARP_KEYS` `:117` 是 `arp` 动词的文法，存在的理由是渲染层缺失时
 `arp` 与 `help arp` 仍要能答，而
 `tests/test_static_rules.py:OwnershipBoundaryTest` 的
@@ -408,7 +415,7 @@ gap，最后合成一句 `reason`，其中第三种是从渲染器自己的
 ARP 的测试基本按模块边界一个文件（21 个文件里 10 个贴着模块，另外 11 个管的是跨
 边界的事）：
 
-    test_advrender_params.py       参数表本身：49 键、区间、门禁表与表一致
+    test_advrender_params.py       参数表本身：50 键、区间、门禁表与表一致
     test_advrender_abi.py          shader 文本、打包字节、可见性 id、loader 拼装
     test_advrender_sources.py      合并绘制集：四块缓冲与渲染器自己的记录
     test_advrender_visibility.py   visibility、ground、shading 三遍的绑定与含义
