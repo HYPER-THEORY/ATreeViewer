@@ -644,7 +644,10 @@ class TestPipelinedReadback(unittest.TestCase):
       in it: a live pump reuses the buffer it just harvested, so a promise that resolved
       before its copy landed would hand back the frame before last under the new frame's
       number. The still-target case cannot see this -- a recycled buffer holding the
-      identical still picture is indistinguishable from the fresh copy.
+      identical still picture is indistinguishable from the fresh copy;
+    * both staging buffers still owned by unresolved copies -- the issue refuses: nothing
+      is submitted, the stall counter is the tick's surfacing, the caller keeps the bitmap
+      it holds, and the door issues again on the next call instead of dying of the stall.
     """
 
     WIDTH = 320
@@ -885,6 +888,71 @@ class TestPipelinedReadback(unittest.TestCase):
                          "a live orbit retired a copy of a target that never died")
         self.assertEqual(after.get("readback_stalls", 0), 0,
                          "a two-buffer pool stalled on a pump that frees as it harvests")
+
+    def test_a_pool_exhaustion_stall_submits_nothing_and_the_door_survives_it(self):
+        """Hazard (f): both staging buffers in flight -- the issue refuses and counts it.
+
+        The pool holds two buffers at most, and a tick that finds both still owned by
+        unresolved copies has nowhere to put a new one: ``_issue_copy`` counts
+        ``readback_stalls``, submits nothing, and the caller keeps the bitmap it holds --
+        the same hold the route gives a copy that is merely late, never a stale or
+        repeated picture. The stall must not kill the door: the next call that finds a
+        free buffer issues a copy again and the drain still delivers it. The counter is
+        the surfacing the design specifies; this is the one degradation path that had
+        no test.
+        """
+        renderer = self._renderer()
+        renderer.render()
+        frames = int(renderer._frames)
+        before = self._gates(renderer)
+        stride = ((self.WIDTH * 4 + 255) // 256) * 256
+
+        class StuckBuffer:
+            """A staging buffer that never resolves, so its pool slot stays owned."""
+
+            def __init__(self):
+                self.map_state = "pending"
+
+            def unmap(self):
+                self.map_state = "unmapped"
+
+        stuck = [StuckBuffer(), StuckBuffer()]
+        generation = int(renderer._target_generation)
+        renderer._read_slots = [{"buffer": buffer, "frames": frames, "stride": stride,
+                                 "height": self.HEIGHT, "generation": generation,
+                                 "promise": None} for buffer in stuck]
+        renderer._read_pool = [{"stride": stride, "height": self.HEIGHT,
+                                "buffer": buffer} for buffer in stuck]
+        pair = renderer.read_pixels_pipelined(converge=False)
+        self.assertIsNone(pair, "a stalled tick handed out pixels it never copied")
+        after = self._gates(renderer)
+        self.assertEqual(after["readback_stalls"], before["readback_stalls"] + 1,
+                         "a pool with no free buffer did not count its stall")
+        self.assertEqual(after["readbacks"], before["readbacks"],
+                         "a stalled tick submitted a copy anyway")
+        self.assertEqual(after["readback_harvests"], before["readback_harvests"],
+                         "a stalled tick harvested something it did not own")
+        self.assertEqual(after["readback_drops"], before["readback_drops"],
+                         "a stall retired the copies it refused to displace")
+        self.assertGreater(after["readback_waits"], before["readback_waits"],
+                           "a tick that harvested nothing did not book the wait")
+        renderer._read_slots = []
+        renderer._read_pool = []
+        renderer.render()
+        self.assertIsNone(renderer.read_pixels_pipelined(converge=False),
+                          "the tick after the stall issued nothing to harvest")
+        pair = renderer.drain_readback()
+        self.assertIsNotNone(pair, "the door never recovered from one pool stall")
+        array, delivered = pair
+        self.assertEqual(int(delivered), int(renderer._frames),
+                         "the recovery drain delivered %r, not the frame it issued"
+                         % (delivered,))
+        self.assertEqual(array.shape, (self.HEIGHT, self.WIDTH, 4))
+        settled = self._gates(renderer)
+        self.assertEqual(settled["readback_stalls"], after["readback_stalls"],
+                         "the recovery tick stalled a second time")
+        self.assertEqual(settled["readback_drops"], after["readback_drops"],
+                         "the recovery retired a live copy")
 
 
 if __name__ == "__main__":
