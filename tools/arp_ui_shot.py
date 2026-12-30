@@ -59,6 +59,24 @@ Usage
 The second line is what a restyle run looks like: identical switches plus the combo lists,
 so the two manifests differ only by what the layout did.
 
+A probe script of your own
+-------------------------
+Prefer this tool: it already parks everything.  When a question needs a widget this tool does
+not build, the script still may not map a window -- a frame stamped on the primary display
+takes work away from whoever is sitting there.  Three lines from this module cover it::
+
+    sys.path.insert(0, ROOT)                      # ROOT = the repository root
+    from tools import arp_ui_shot as cap
+    app = QtWidgets.QApplication([])
+    cap.install_never_map(app)          # the net: nothing maps, even a bare widget.show()
+    ...
+    cap.show_on_secondary(QtGui, tab)   # or just tab.show(); the net arms it at Show time
+
+``install_never_map`` is the one to remember for a hand-written script, because it does not
+depend on remembering to park: it catches a show request on any unmapped-yet top level, arms
+``WA_DontShowOnScreen`` there and then, and counts the catch.  ``--allow-map`` turns the net off
+in this tool for the rare session that genuinely wants a live window to look at.
+
 Nothing under ``atreeviewer/`` is written to.  The panel is built with
 ``controller=None``, the documented "no session yet" state, which needs no GPU.
 """
@@ -211,6 +229,50 @@ def show_on_secondary(QtGui, widget, turns=PUMP_SHOW):
     return note
 
 
+def install_never_map(app):
+    """Refuse, process-wide, any top-level that tries to map on a screen; return the guard.
+
+    A hand-written probe cannot be trusted to park every window it makes -- and a probe that
+    forgets once steals a frame of the main screen from whoever is working there, which is the
+    complaint rule 10.114 exists to stop.  This filter is the backstop: it sits on the
+    application, watches for a show request on a window that has not been armed with
+    ``WA_DontShowOnScreen``, arms it there and then, and counts the catch so the caller can
+    report that the net was needed at all.  ``guard.caught`` staying at zero is the interesting
+    number -- it says every window in the process was armed by hand before ``show()``.
+
+    Call it directly after creating the ``QApplication``, before building any widget.  It lives
+    in ``tools/`` rather than in the package on purpose: the shipped app must keep mapping its
+    own windows, only measurement processes are not allowed to.
+    """
+    from PySide6 import QtCore, QtWidgets
+
+    class _Guard(QtCore.QObject):
+        def __init__(self):
+            super().__init__()
+            self.caught = 0
+
+        def eventFilter(self, obj, event):
+            if event.type() != QtCore.QEvent.Show:
+                return False
+            widget = obj if isinstance(obj, QtWidgets.QWidget) else None
+            if widget is None or widget.isWindow():
+                window = widget
+            else:
+                window = widget.window()
+            if window is None or window.testAttribute(QtCore.Qt.WA_DontShowOnScreen):
+                return False
+            window.setAttribute(QtCore.Qt.WA_DontShowOnScreen, True)
+            self.caught += 1
+            return False
+
+    guard = _Guard()
+    app.installEventFilter(guard)
+    # The application holds a raw pointer; without a Python owner the filter is collected and
+    # Qt leaves a dangling receiver, which crashes later show calls instead of protecting them.
+    app._arp_never_map_guard = guard
+    return guard
+
+
 class Harness(object):
     """One process, one QApplication, the same panel at several widths."""
 
@@ -221,6 +283,8 @@ class Harness(object):
         #: Whether the capture window was actually mapped; rule 10.114 wants this False.
         self.mapped = None
         self.screen_note = None
+        #: Application event filter that refuses to map anything; None with --allow-map.
+        self.guard = None
         self.files = []
         self.app = None
         self.qss = ""
@@ -257,6 +321,10 @@ class Harness(object):
         """The shipped boot sequence: application, then sheet, then palette."""
         self.app = self.QtWidgets.QApplication.instance() or self.QtWidgets.QApplication([])
         self.app.setApplicationName("ATreeViewer")
+        # The net goes on before any widget exists, so a row that forgets to be parked cannot
+        # reach the primary screen; --allow-map is the escape hatch for a deliberate live window.
+        if not getattr(self.args, "allow_map", False):
+            self.guard = install_never_map(self.app)
         # apply_theme already calls apply_palette; both are named so the harness spells out
         # what atreeviewer.app.install_theme(app) does in one line.  The sheet is what sets
         # font-family and font-size, which is what every width number below depends on.
@@ -790,6 +858,9 @@ class Harness(object):
         QSS, not ``QApplication.font()``, is what the rows actually paint with.
         """
         block = {"device_pixel_ratio": None, "screens": [], "resolved_font": None,
+                 #: How many windows tried to map before being parked -- the tool arms every
+                 #: capture itself, so the honest reading of this is 0 for a clean run.
+                 "never_map_caught": (int(self.guard.caught) if self.guard is not None else None),
                  "row_object_name_example": ""}
         tab = None
         try:
@@ -984,6 +1055,8 @@ def build_parser():
     parser.add_argument("--popups", action="store_true",
                         help="also grab the open list of one count and one mode combo "
                              "(a combo popup is its own top level and never appears in a tab grab)")
+    parser.add_argument("--allow-map", action="store_true", dest="allow_map",
+                    help="let capture windows actually map on screen, which rule 10.114 forbids and only a deliberate live-window session wants")
     parser.add_argument("--platform", default="windows",
                         help="QT_QPA_PLATFORM to force (default windows)")
     parser.add_argument("--raw-dpr", action="store_true", dest="raw_dpr",
