@@ -1958,6 +1958,12 @@ class ShadowStage:
           pack the same texel count has to say which end of the domain is live;
         * a packed depth lane left :data:`SHADOW_BIAS_TEXEL_BUDGET`, which is the arithmetic form
           of "this bias is wider than the map's own error it exists to bridge".
+
+        The budget bullet is a dead-man switch on the shipped asset, not a live warning:
+        nine measured combinations all packed a constant 1.280 map texels, inside the
+        1.0-to-3.0 budget, so the ``worst > high`` note cannot fire there. The floor
+        bullets above keep their explanation, and the note stays armed for an asset or
+        a resolution that actually packs past the budget.
         """
         constant, slope = volume.bias_texels
         self._bias_texels = (float(constant), float(slope))
