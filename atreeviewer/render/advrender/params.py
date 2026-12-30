@@ -84,6 +84,7 @@ __all__ = [
     "ARPPARAMS_SIZE",
     "VECTOR_EPSILON",
     "HINT_LIMIT",
+    "LABEL_LIMIT",
 ]
 
 # ---------------------------------------------------------------------------
@@ -112,6 +113,14 @@ VECTOR_EPSILON = 1e-6
 #: tooltip, and a tooltip this long is what a person can read while the pointer stays put;
 #: the measurement rationale lives in ``description``, which no widget prints.
 HINT_LIMIT = 80
+
+#: Characters a parameter's ``label`` may spend.  The label is the row's name in a column
+#: about 118 pixels wide, so it is a phrase rather than a sentence: what a row moves is the
+#: label's job, and why or by how much is the hint's.  ``enable`` at 22 is the row that sets
+#: the ceiling -- the master switch names the pipeline it switches because the panel's own
+#: heading is the only other place the phrase appears -- and :mod:`atreeviewer.ui.arp_strings`
+#: is what keeps a longer name off the screen rather than ``params`` shortening it to jargon.
+LABEL_LIMIT = 22
 
 #: The analytic ground plane is not a node. The visibility buffer still has to name it,
 #: and the shading pass has to know a hit is the plane rather than an asset triangle.
@@ -327,19 +336,19 @@ def _v(name, group, label, default, kind=COLOR, desc="", hint=""):
 # this suite can make without a device: the frames are in ``cache/mine/`` and the rig that
 # re-derives them is ``cache/shot/run6.py calib``.
 ARP_PARAMS = (
-    _b("enable", GROUP_MASTER, "Enable Pipeline", False,
+    _b("enable", GROUP_MASTER, "Enable Advanced Render", False,
        "Draw the 3D Viewport from the experimental pipeline instead of the shipped "
        "one. The shipped pipeline keeps running byte for byte when this is off.",
-       hint="Draw the viewport from ARP instead of the shipped pipeline."),
+       hint="Draw the picture with the advanced renderer instead of the usual one."),
     _b("ground.enable", GROUP_GROUND, "Enable Ground", False,
        "Add an analytic plane at the bottom of the scene bounds. It only exists "
        "inside ARP: it is not picked, not boxed, and not in any debug overlay.",
-       hint="Adds an analytic ground plane at the bottom of the scene bounds."),
-    _v("ground.color", GROUP_GROUND, "Ground Colour", (0.42, 0.42, 0.44),
+       hint="Adds a flat floor plane at the bottom of the scene."),
+    _v("ground.color", GROUP_GROUND, "Colour", (0.42, 0.42, 0.44),
        desc="Display-referred albedo of the analytic plane. Lit like a surface, so a "
             "white plane under full light clips.",
-       hint="Albedo of the ground plane; it is lit, so a white one clips."),
-    _f("ground.size", GROUP_GROUND, "Ground Size", 6.0, 1.0, 128.0, 0.5,
+       hint="Colour of the ground plane; it is lit, so white clips."),
+    _f("ground.size", GROUP_GROUND, "Size", 6.0, 1.0, 128.0, 0.5,
        "Half extent of the plane in scene radii. Past the bound the plane still receives "
        "shadow and AO, so a small value leaves a visible horizon, and the horizon is what "
        "the low end of the band is for: at 1 the plane is smaller than the tree's own "
@@ -353,27 +362,27 @@ ARP_PARAMS = (
        "this lane by 40, which is filed with the shadow owner rather than hidden by a cap "
        "here. The plane is a coverage knob, not a look knob: past the horizon it costs "
        "fill and changes nothing you can see.",
-       hint="Half extent of the plane in scene radii; small values show a horizon."),
-    _f("ground.offset", GROUP_GROUND, "Ground Offset", 0.002, 0.0, 0.05, 0.0005,
+       hint="How wide that floor is; a small one shows a horizon line."),
+    _f("ground.offset", GROUP_GROUND, "Ground Height", 0.002, 0.0, 0.05, 0.0005,
        "How far above the bottom of the scene bounds the plane sits, in scene radii. "
        "Zero makes a floor coplanar with the asset and z-fights.",
-       hint="How far above the scene floor the plane sits; zero z-fights."),
+       hint="How far above the floor the plane sits; zero makes it flicker."),
     _b("ground.shadow", GROUP_GROUND, "Ground Shadow", True,
        "Let the plane be darkened by the shadow map. Off leaves it lit even where an "
        "asset occludes the light.",
-       hint="Lets the shadow map darken the plane; off leaves it fully lit."),
+       hint="Lets shadows fall on the floor; off leaves it fully lit."),
     _b("ground.ao", GROUP_GROUND, "Ground AO", True,
        "Let the plane be darkened by ambient occlusion, which is what writes the "
        "contact ring under an asset.",
-       hint="Lets ambient occlusion darken the plane; it writes the contact ring."),
-    _v("light.dir", GROUP_LIGHT, "Light Direction", (0.466, 0.744, 0.478),
+       hint="Lets soft shading darken the floor; it draws the contact ring."),
+    _v("light.dir", GROUP_LIGHT, "Direction", (0.466, 0.744, 0.478),
        kind=DIRECTION,
        desc="Surface to light direction in world space. Normalised when packed; a zero "
             "vector is refused rather than silently pointed somewhere. The shadow map "
             "looks along the same vector, so this one line moves the lit side and the "
             "cast shadow together.",
-       hint="Direction to the light in world space; the map looks along it too."),
-    _f("light.intensity", GROUP_LIGHT, "Light Intensity", 2.4, 0.0, 8.0, 0.05,
+       hint="Which way the light comes from; the shadow map looks along it too."),
+    _f("light.intensity", GROUP_LIGHT, "Intensity", 2.4, 0.0, 8.0, 0.05,
        "Multiplier on the direct term. One leaves the sun at the stored colour's own 0.64 "
        "linear, so a white face on it cannot reach display white; 2.4 puts a face-on "
        "white surface at 1.53 linear radiance, past the unit white point, which is what "
@@ -386,8 +395,8 @@ ARP_PARAMS = (
        "a legal value and leaves the ambient hemisphere only -- at zero the mask reads 54 "
        "per cent of the unlit frame and goes 15 luma bluer than it is red, which is the "
        "sky's own colour and nothing else.",
-       hint="Multiplier on the direct term; one leaves a white face below white."),
-    _v("light.color", GROUP_LIGHT, "Light Colour", (0.82, 0.82, 0.78),
+       hint="How strong the light is; one leaves a white face short of white."),
+    _v("light.color", GROUP_LIGHT, "Colour", (0.82, 0.82, 0.78),
        desc="Display-referred colour of the direct light, and therefore of the "
             "transmission a thin leaf passes on: a warm lamp makes a backlit canopy warm.",
        hint="Colour of the direct light, and of light through a thin leaf."),
@@ -396,7 +405,7 @@ ARP_PARAMS = (
             "It is a hemisphere, not a fill: a surface reads it in full facing up and a "
             "dimmed copy of itself facing down, which is what keeps the shaded side of a "
             "leaf from reading as a hole punched in the picture.",
-       hint="Colour of the sky hemisphere standing in for indirect light."),
+       hint="Colour of the sky, standing in for bounced light."),
     _f("light.ambient_intensity", GROUP_LIGHT, "Ambient Intensity", 4.0, 0.0, 16.0, 0.05,
        "Multiplier on the ambient hemisphere, which ``arp_shade.wgsl`` reads as a sky "
        "above the horizon and a dimmer copy of it below. Four puts the sky at a sixth of "
@@ -412,22 +421,22 @@ ARP_PARAMS = (
        "same two lanes, so raising this also lets occlusion darken more: 0.637 at the old "
        "pair, 0.662 here. The band runs to sixteen because the row's old ceiling of four "
        "was a default the rig needed rather than a limit the model has.",
-       hint="Multiplier on the sky term; zero punches holes in shaded sides."),
+       hint="How bright the sky light is; zero leaves shaded sides pitch dark."),
     _b("shadow.enable", GROUP_SHADOW, "Enable Shadow", True,
        "Render the scene depth from the light and darken what it occludes. Off removes "
        "the shadow map pass entirely, including its contact-shadow input.",
-       hint="Draws scene depth from the light and darkens what it occludes."),
-    _c("shadow.resolution", GROUP_SHADOW, "Map Resolution", 2048,
+       hint="Works out what the light can see and darkens the rest as shadow."),
+    _c("shadow.resolution", GROUP_SHADOW, "Resolution", 2048,
        (512, 1024, 2048, 4096),
        "Square depth map edge in texels. A new value rebuilds the map and its filters; "
        "a steady light and scene do not redraw it.",
-       hint="Square depth map edge in texels; a new value rebuilds the map."),
-    _m("shadow.mode", GROUP_SHADOW, "Shadow Filter", "pcf",
+       hint="Picture quality of the shadow's own photo; higher costs more."),
+    _m("shadow.mode", GROUP_SHADOW, "Filter", "pcf",
        tuple(sorted(SHADOW_MODE_CODE)),
        "pcf is a fixed kernel, pcss searches for blockers and grows the kernel with the "
        "penumbra estimate, vsm blurs a two channel moment map to hold back light leaks.",
-       hint="Filter for the map: pcf fixed, pcss adaptive, vsm blurred moments."),
-    _c("shadow.samples", GROUP_SHADOW, "Shadow Samples", 16, (4, 8, 16, 32),
+       hint="How the shadow edge is smoothed: PCF fixed, PCSS adaptive, VSM soft."),
+    _c("shadow.samples", GROUP_SHADOW, "Samples", 16, (4, 8, 16, 32),
        "Taps per filtered lookup for pcf and pcss, and the blocker search width for "
        "pcss. For vsm this is the tap count of the blur pass instead. The bottom of the "
        "ladder is the demonstration: at radius 24 on the reference asset, 4 taps leaves "
@@ -439,8 +448,8 @@ ARP_PARAMS = (
        "a rung here is a compile, and the abi's wider ``ARP_MAX_SAMPLES`` guard (48) is "
        "the shader-side bound the loops declare, one stop above the variant domain. A "
        "request past the ladder is refused rather than served.",
-       hint="Taps per filtered lookup; 4 shows speckle, above 16 buys little."),
-    _f("shadow.radius", GROUP_SHADOW, "Shadow Radius", 3.0, 0.0, 8.0, 0.1,
+       hint="How many probes smooth each shadow edge; 4 shows speckle, 16 is enough."),
+    _f("shadow.radius", GROUP_SHADOW, "Radius", 3.0, 0.0, 8.0, 0.1,
        "Filter radius in shadow texels on a map of 2048 edges, so a coarser or finer map "
        "keeps the same physical penumbra and buys silhouette instead. Zero makes a hard "
        "edged mask, which shows the map resolution as stair-stepping; the default sits "
@@ -452,29 +461,29 @@ ARP_PARAMS = (
        "recorded here as the reason NOT to extend: past 8 the row stops buying a look "
        "and the 50-steps-of-headroom rule the mirrors pin would become 610 steps of "
        "unmeasured mush.",
-       hint="Filter radius in map texels; zero gives a hard stair-stepped edge."),
+       hint="How soft a shadow's edge is; zero gives a hard stair-step."),
     _f("shadow.bias", GROUP_SHADOW, "Depth Bias", 0.04, 0.0, 0.5, 0.005,
        "Depth bias as a fraction of a scene radius. One knob feeds both the constant "
        "term and the slope term of the adaptive bias, so it stays a distance on the "
        "surface at any map resolution: raising it detaches the shadow from the caster, "
        "lowering it makes surfaces shadow themselves.",
-       hint="Depth bias in scene radii; high detaches a shadow from its caster."),
+       hint="Slides a shadow along the view; high detaches it from its object."),
     _f("shadow.normal_bias", GROUP_SHADOW, "Normal Bias", 0.02, 0.0, 0.2, 0.005,
        "How far along the surface normal the sample is pushed before it is compared, in "
        "scene radii. Thin geometry needs a small value or the shadow disappears.",
-       hint="Sample shift along the normal; high drops thin casters' shadows."),
+       hint="Nudges each sample off a sloped face; high loses thin leaves."),
     _f("shadow.blocker", GROUP_SHADOW, "Blocker Spread", 1.0, 0.5, 4.0, 0.1,
        "How wide the pcss blocker search reaches relative to the filter radius, and how "
        "much of that spread the penumbra estimate keeps. Ignored by pcf and vsm.",
-       hint="Width of the pcss blocker search; pcf and vsm ignore it."),
+       hint="How wide PCSS looks for blockers; PCF and VSM ignore it."),
     _f("shadow.vsm_min_variance", GROUP_SHADOW, "VSM Min Variance", 0.002, 0.0, 0.1,
        0.0005, "Floor under the moment map variance. A flat region would otherwise "
        "divide by nothing and report an infinitely soft edge.",
-       hint="Floor under the moment variance, which sets the softest edge."),
+       hint="Sets the softest edge VSM may make; low keeps edges firm."),
     _f("shadow.vsm_max_variance", GROUP_SHADOW, "VSM Max Variance", 0.25, 0.0, 1.0,
        0.01, "Ceiling on the variance, which is what stops the Chebyshev bound from "
              "lighting the far side of a thin caster.",
-       hint="Ceiling on the variance; low leaks light past a thin caster."),
+       hint="Caps how soft VSM may get; a low cap leaks past thin leaves."),
     _f("shadow.vsm_blur", GROUP_SHADOW, "VSM Blur Radius", 2.0, 0.0, 32.0, 0.1,
        "Separable blur radius applied to the moment map, in map texels. The kernel floors a "
        "tap step to half a texel, and the floor is measurable rather than asserted: 0.1, 0.2 "
@@ -488,13 +497,13 @@ ARP_PARAMS = (
        "radius passes the caster's own width the moments stop describing it, the variance "
        "saturates, and light leaks under the leaf instead of the edge softening; 32 is that "
        "frame, and leaks are worst where this is large and the max variance is small.",
-       hint="Moment map blur in map texels; past a leaf's width it leaks."),
+       hint="How far the softness spreads; past a leaf's width it leaks."),
     _f("shadow.extent", GROUP_SHADOW, "Light Volume", 1.2, 0.5, 4.0, 0.05,
        "Scale of the orthographic light volume in scene radii, which is framed around "
        "the casters and the ground their shadows land on rather than around the scene "
        "centre. Everything outside it casts nothing, which is how an oversized asset "
        "keeps its own shadow off.",
-       hint="Size of the light volume in scene radii; outside it nothing casts."),
+       hint="How much of the scene the shadow map covers; outside it nothing casts."),
     _b("contact.enable", GROUP_CONTACT, "Enable Contact", True,
        "March the depth buffer along the view ray for a short range and darken where it "
        "hits, which is the only shadow that survives a coarse shadow map. On the tier D "
@@ -502,26 +511,26 @@ ARP_PARAMS = (
        "35.7 per cent of the canopy's texels move, and 3.14 LSB of shade buys 0.66 LSB of "
        "extra crevice-to-face separation -- the best separation per unit of darkening the "
        "group has, because it stops at the first hit instead of tinting everything.",
-       hint="Depth-buffer marching for the contact that survives a coarse map."),
-    _c("contact.steps", GROUP_CONTACT, "Contact Steps", 16, (4, 8, 16, 24, 32, 48),
+       hint="Draws the close contact shadow a coarse shadow map would miss."),
+    _c("contact.steps", GROUP_CONTACT, "Steps", 16, (4, 8, 16, 24, 32, 48),
        "Screen space marches per pixel. The march stops early on the first hit and "
        "skips empty regions through the Hi-Z pyramid, so the cost is below this count.",
-       hint="Screen-space marches per pixel; each march stops on the first hit."),
-    _f("contact.length", GROUP_CONTACT, "Contact Length", 0.14, 0.0, 1.0, 0.005,
+       hint="How many checks each point makes; each stops on the first hit."),
+    _f("contact.length", GROUP_CONTACT, "Length", 0.14, 0.0, 1.0, 0.005,
        "March distance in scene radii. Past the depth range the ray has nothing to hit.",
-       hint="How far the contact march runs, in scene radii."),
-    _f("contact.thickness", GROUP_CONTACT, "Contact Thickness", 0.03, 0.0, 0.5, 0.002,
+       hint="How far the contact search reaches into the scene."),
+    _f("contact.thickness", GROUP_CONTACT, "Thickness", 0.03, 0.0, 0.5, 0.002,
        "How much depth a hit must exceed the ray's own depth by. A small value makes "
        "surfaces shadow themselves; a large one keeps only thick occluders.",
-       hint="Depth gap a hit needs; a small one makes surfaces shade themselves."),
-    _f("contact.power", GROUP_CONTACT, "Contact Power", 2.5, 0.25, 8.0, 0.1,
+       hint="How deep a hit must be; a small gap makes a face shade itself."),
+    _f("contact.power", GROUP_CONTACT, "Power", 2.5, 0.25, 8.0, 0.1,
        "Exponent on the distance falloff of a hit, so where along the march the darkening lands.",
-       hint="Exponent on the hit falloff, so where along the march it darkens."),
-    _f("contact.min_distance", GROUP_CONTACT, "Contact Start", 0.01, 0.0, 0.2,
+       hint="How quickly the contact shadow fades away; high hugs the touch."),
+    _f("contact.min_distance", GROUP_CONTACT, "Start Distance", 0.01, 0.0, 0.2,
        0.002,
        "How far along the ray the march begins, in scene radii. Zero makes every "
        "surface find itself in the depth buffer.",
-       hint="Where the march begins; zero makes every surface find itself."),
+       hint="Where the search begins; zero makes every face shade itself."),
     _b("gtao.enable", GROUP_GTAO, "Enable GTAO", True,
        "Estimate hemispherical visibility from the depth buffer in screen space and "
        "multiply it into the ambient term. Of the three occlusion terms only it and the "
@@ -534,22 +543,22 @@ ARP_PARAMS = (
        "it does not grow by turning the dial: radius 0.25 and 0.50 buy 7.19 and 7.87 LSB of "
        "level for 0.44 and 0.48 LSB of gap. What decides whether any of it reaches the "
        "picture is the composite, which clips this term under the DFAO floor.",
-       hint="Screen-space occlusion from depth, multiplied into the ambient term."),
-    _f("gtao.radius", GROUP_GTAO, "GTAO Radius", 0.12, 0.0, 1.0, 0.005,
+       hint="Darkens creases from the picture's own depth, added to the sky light."),
+    _f("gtao.radius", GROUP_GTAO, "Radius", 0.12, 0.0, 1.0, 0.005,
        "Occlusion query radius in scene radii. Larger values darken crevices and, past "
        "a point, darken whole flat surfaces.",
-       hint="Occlusion query radius in scene radii; large greys flat faces too."),
-    _c("gtao.samples", GROUP_GTAO, "GTAO Samples", 16, (4, 8, 16, 32),
+       hint="How far around a point it looks for cover; large greys flat faces."),
+    _c("gtao.samples", GROUP_GTAO, "Samples", 16, (4, 8, 16, 32),
        "Directions sampled per pixel. The pattern rotates every frame and TAA averages "
        "it out, so a low count converges slowly rather than looking wrong in one frame.",
-       hint="Directions sampled per pixel; the pattern rotates and TAA averages it."),
-    _f("gtao.scale", GROUP_GTAO, "GTAO Height Scale", 1.0, 0.0, 4.0, 0.05,
+       hint="Directions tried at each point; the pattern turns and TAA blends it."),
+    _f("gtao.scale", GROUP_GTAO, "Height Scale", 1.0, 0.0, 4.0, 0.05,
        "How quickly a sample's height above the horizon is allowed to occlude. Zero "
        "turns the estimate into a flat plane test.",
-       hint="How fast a sample's height occludes; zero is a flat plane test."),
-    _f("gtao.power", GROUP_GTAO, "GTAO Power", 1.0, 0.25, 4.0, 0.05,
+       hint="How tall a neighbour counts as; zero treats everything as flat."),
+    _f("gtao.power", GROUP_GTAO, "Power", 1.0, 0.25, 4.0, 0.05,
        "Exponent on the visibility term, so how much of the ambient survives contact.",
-       hint="Exponent on the GTAO term; high keeps less ambient in a crevice."),
+       hint="How hard creases are darkened; high leaves less sky light in them."),
     _b("dfao.enable", GROUP_DFAO, "Enable DFAO", True,
        "Sample a distance field volume built from the occupied cells of the scene: the "
        "merged streams' triangles are rasterized into a res-cubed grid over the scene "
@@ -567,8 +576,8 @@ ARP_PARAMS = (
        "differential keeps the opposite sign to GTAO's: faces lose about 1.1 LSB more "
        "than the crack walls, so the gaps between two blossom clusters come out lighter "
        "than the faces.",
-       hint="Occlusion from a distance field of the scene's own triangles."),
-    _c("dfao.resolution", GROUP_DFAO, "DFAO Resolution", 64, (32, 64, 128),
+       hint="Darkens creases from a distance map built from the scene's shape."),
+    _c("dfao.resolution", GROUP_DFAO, "Resolution", 64, (32, 64, 128),
        "Edge of the distance field volume in voxels. A new value rebuilds the volume: "
        "the rebuild rasterizes the seeded triangles and runs the chamfer sweeps over "
        "res-cubed cells, so its cost follows the cube of this edge and the seeded "
@@ -579,8 +588,8 @@ ARP_PARAMS = (
        "sharpens, so a coarse cell keeps its occlusion broad and soft while a fine one "
        "spends its authority on the contact and takes it back from the far wall. The "
        "asset or its representation decides the contents.",
-       hint="Distance field edge in voxels; a new value rebuilds the volume."),
-    _f("dfao.range", GROUP_DFAO, "DFAO Range", 0.5, 0.0, 4.0, 0.01,
+       hint="Detail of the occlusion model; a new value rebuilds it."),
+    _f("dfao.range", GROUP_DFAO, "Range", 0.5, 0.0, 4.0, 0.01,
        "Distance over which the field occludes, in scene radii. Beyond it the field "
        "reads as fully open and the march breaks at the volume's wall. The query's "
        "lift and hit floor both scale with it, so narrowing it spends authority on the "
@@ -592,18 +601,18 @@ ARP_PARAMS = (
        "authority from the near tap faster than the widened window pays it back in "
        "hits. The band runs to four scene radii so the reviewer can drive the term past "
        "its useful end; this construction's own measured stops end at 1.0.",
-       hint="Distance over which the field occludes, in scene radii."),
-    _c("dfao.steps", GROUP_DFAO, "DFAO Steps", 6, (2, 4, 6, 8, 12, 16),
+       hint="How far the distance map reaches into the scene."),
+    _c("dfao.steps", GROUP_DFAO, "Steps", 6, (2, 4, 6, 8, 12, 16),
        "Rays cast per pixel into the field. Each ray sphere-traces by the distance "
        "field itself with a 12-tap budget, so the step count is an upper bound rather "
        "than a fixed cost. When the field says a tap is solid, the ownership walk "
        "names the blocker and a box distance is 1-Lipschitz, so the walk runs at most "
        "twice per ray and the table's length prices two passes per ray rather than "
        "one per tap.",
-       hint="Rays per pixel into the field; each traces at most 12 taps."),
-    _f("dfao.power", GROUP_DFAO, "DFAO Power", 1.0, 0.25, 4.0, 0.05,
+       hint="How many probes each point sends into the map; each takes 12 samples."),
+    _f("dfao.power", GROUP_DFAO, "Power", 1.0, 0.25, 4.0, 0.05,
        "Exponent on the field's visibility term.",
-       hint="Exponent on the DFAO term; high deepens what the field reports."),
+       hint="How dark the distance map makes creases; high deepens the effect."),
     _b("taa.enable", GROUP_TAA, "Enable TAA", True,
        "Jitter the ARP projection per frame and accumulate history. Off falls back "
        "to an SMAA edge filter over the same frame AND freezes the sampling phase, "
@@ -611,7 +620,7 @@ ARP_PARAMS = (
        "consecutive pairs moved a texel, tier D cherry at 700x700). On, the frame "
        "is a running average, and past its window a still view goes byte-still with it "
        "too -- see taa.history.",
-       hint="Jitters the projection per frame and accumulates the history."),
+       hint="Shifts each frame a little and blends the frames into one picture."),
     _f("taa.history", GROUP_TAA, "History Weight", 0.85, 0.0, 0.98, 0.01,
        "How much of the previous frame survives the blend. The weight is min(this, "
        "1 - 1/frames), so it stops growing once the history holds 1 / (1 - this) "
@@ -623,12 +632,12 @@ ARP_PARAMS = (
        "byte; 32.06% at 0.0, where nothing accumulates and every frame is one fresh "
        "jittered sample; 1.45% at the 0.98 ceiling, which is not failing to freeze but "
        "asking for a 51-frame window that twelve frames have not filled.",
-       hint="Share of the previous frame kept; a still camera goes byte-still."),
+       hint="Share of the previous frame kept; a still camera settles to steady."),
     # The floor is the shader's, not a rounding choice: cs_taa packs the weight through
     # max(par.taa_clamp, 0.05), so a declared 0.0 would be a slider stop that silently
     # paints 0.05's picture. Naming the reachable minimum instead is
     # what keeps the row honest; 0.05 is already the tightest behaviour the pass has.
-    _f("taa.clamp", GROUP_TAA, "History Clamp", 0.35, 0.05, 2.0, 0.05,
+    _f("taa.clamp", GROUP_TAA, "Colour Clamp", 0.35, 0.05, 2.0, 0.05,
        "Size of the colour box a history sample must land inside before it is kept, "
        "scaled by the 3x3 spread of the CURRENT image around the texel, so 1.0 is "
        "the plain box and 0.05 rejects history nearly everywhere -- the frame then "
@@ -640,7 +649,7 @@ ARP_PARAMS = (
        "the reason a 0.25 deg orbit is already free of trails). Measured on tier D "
        "cherry at 700x700 over twelve still frames: 0.05, 0.35 and 2.0 all end with the "
        "last pair byte-identical, because past the window the freeze outranks the box.",
-       hint="Colour box a history sample must land in; small rejects history."),
+       hint="How far a new colour may move before the history is thrown away."),
     _f("taa.jitter", GROUP_TAA, "Jitter Amplitude", 1.0, 0.0, 2.0, 0.05,
        "Sub-pixel offset as a RADIUS in texels, so the sample spread is twice this: "
        "1.0 reaches a texel either side of the pixel centre, while 0.5 is the "
@@ -652,7 +661,7 @@ ARP_PARAMS = (
        "twelve-frame still walk byte-identical at tier D 700x700 -- it is the sample "
        "position, since a +-0.5 texel walk is what turns one hard silhouette into the "
        "several different edges the average can soften.",
-       hint="Sub-pixel offset radius in texels; above 0.5 samples off target."),
+       hint="How far each frame shifts before mixing; above 0.5 blurs."),
     _f("smaa.threshold", GROUP_POST, "SMAA Threshold", 0.08, 0.0, 1.0, 0.005,
        "Contrast a neighbour pair must straddle before its corner is softened, as the "
        "gap over the luma span of the same triple -- a ratio, not an absolute colour "
@@ -662,12 +671,12 @@ ARP_PARAMS = (
        "sits off the pair's midpoint, capped at half a texel. Lower catches more "
        "geometry and blurs more interior detail. Only live with TAA off: the accumulate "
        "is the anti-aliaser when the history is running.",
-       hint="Edge contrast SMAA softens; only live while TAA is off."),
+       hint="How sharp an edge must be before SMAA softens it; while TAA is off."),
     _f("tone.exposure", GROUP_POST, "Exposure", 1.0, 0.0, 8.0, 0.05,
        "Multiplier applied to the linear HDR buffer before the operator, so it can push "
        "values past the operator's knee.",
-       hint="Scale on the HDR buffer before the curve; pushes past the knee."),
-    _m("tone.operator", GROUP_POST, "Tone Operator", "aces",
+       hint="How bright the whole picture is before the tone curve; high clips."),
+    _m("tone.operator", GROUP_POST, "Operator", "aces",
        tuple(sorted(TONE_OPERATOR_CODE)),
        "reinhard is a single limb curve, aces is the fitted filmic S curve, filmic is a "
        "Hable style shoulder. All three run after exposure and before the display encode. "
@@ -677,7 +686,7 @@ ARP_PARAMS = (
        "onto itself, so with any of the three selected, raising exposure past the knee "
        "cannot make a highlight brighter, and the same knob also flattens the mid "
        "tones. Ask for none and the picture is the light rig's own.",
-       hint="Tone curve: reinhard, aces, filmic, or none for the rig uncurved."),
+       hint="Tone curve: Reinhard, ACES, Filmic, or None for the raw picture."),
     _f("tone.white", GROUP_POST, "White Point", 1.0, 0.05, 8.0, 0.05,
        "Linear radiance that maps to display white. Every operator is evaluated at "
        "value / white, so raising it DARKENS the frame and lowering it brightens it. One "
@@ -689,7 +698,7 @@ ARP_PARAMS = (
        "reads 34.0 with 7.9 per cent of it under 8 luma. The floor is the clamp the shader "
        "already applies to this lane, so the slider reaches exactly as far as the encode "
        "can go and no further.",
-       hint="Radiance that maps to display white; raising it darkens the frame."),
+       hint="What counts as fully white on screen; raising it darkens the picture."),
     _f("tone.contrast", GROUP_POST, "Contrast", 1.0, 0.0, 2.0, 0.01,
        "Slope applied around the middle of the DISPLAY range, after the encode, so 0.5 "
        "here is the grey a person is looking at rather than the linear value that produced "
@@ -698,7 +707,7 @@ ARP_PARAMS = (
        "mean channel fell to 63 where the display pivot gives 125, and the shaded canopy "
        "went to solid black, because a linear 0.5 encodes to display 0.74 and everything "
        "below that is pushed a long way down twice as fast.",
-       hint="Slope around mid grey after the encode; one is the identity."),
+       hint="Slope around mid grey; one leaves the picture unchanged."),
     _b("vis.cells", GROUP_VIS, "Cull Cell Boxes", True,
        "Do not draw a voxel box whose eight projected corners bound no sample centre of the "
        "visibility target. Mesh rows are not boxes, are never offered to it, and are byte "
@@ -735,7 +744,7 @@ ARP_PARAMS = (
        "read 3.4519 ms on the voxel arm, far past the 2.5 ms bar the cull was written to "
        "meet -- which is why the default stays ON with the cell 4% over it rather than OFF "
        "with it 38% over.",
-       hint="Skips voxel boxes that cover no visibility sample centre.")
+       hint="Skips screen areas that hold nothing to draw.")
 )
 
 ARP_PARAM_NAMES = tuple(item.name for item in ARP_PARAMS)

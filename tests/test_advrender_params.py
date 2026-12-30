@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import unittest
 
 from atreeviewer.render.advrender import params
@@ -146,6 +147,77 @@ def _refusal(case, call, contains, what):
     case.assertTrue(message.isascii(), "refusal for %s is not pure ASCII: %r" % (what, message))
     case.assertIn(contains, message, "refusal for %s does not name it: %s" % (what, message))
     return message
+
+
+#: Capitals a ``hint`` has to use for a token, derived rather than listed so the guard
+#: cannot go stale: both stored token maps, every group id and every key prefix the table
+#: declares reach it the day they land, and the plain-English ones are taken back out because
+#: a hint is free to say "none of them" without naming the tone operator.  The named acronyms
+#: are not tokens today, which is the point of adding them by hand -- an abbreviation can reach
+#: a tooltip in prose long before it reaches ``SHADOW_MODE_CODE``, and the copy audit found
+#: exactly that in ``pcf fixed, pcss adaptive``.
+def _hint_caps_tokens():
+    # type: () -> set
+    tokens = set(params.SHADOW_MODE_CODE) | set(params.TONE_OPERATOR_CODE)
+    tokens |= set(params.GROUP_TITLES)
+    tokens |= set(name.partition(".")[0] for name in params.ARP_PARAM_NAMES)
+    words = {"none", "master", "post", "vis", "ground", "light", "shadow", "contact",
+             "tone", "enable"}
+    acronyms = {"hdr", "rgb", "uv", "lod", "abi"}
+    return (tokens - words) | acronyms
+
+
+HINT_CAPS_TOKENS = _hint_caps_tokens()
+
+#: Words a ``hint`` may not need a manual for.  A tooltip is read by someone who has never
+#: opened the shader source, and every one of these names the mechanism rather than the picture
+#: the control moves; the table says the same fact in the reader's terms instead.  ``occlusion``
+#: itself is not banned -- it is what the two AO headings already print, and a hint that avoided
+#: it would have to invent a worse word for it.
+HINT_JARGON = (
+    "texel", "uniform", "shader", "albedo", "z-fight", "hemisphere", "barycentric",
+    "encode", "variance map", "moment map", "voxel", "exponent", "multiplier",
+    "radiance", "buffer", "screen-space", "depth-buffer", "march", "lookup", "taps",
+    "world space", "scene radii", "analytic", "falloff", "projection", "occludes",
+)
+
+#: Rows whose label still repeats a word of the section title printed directly above it, and
+#: what the row loses by dropping it.  The heading is free and the name column is not, so an
+#: echo is the first width to reclaim -- but a bare ``Enable`` on six different rows, or a bare
+#: ``Shadow`` where cast and receive are two different switches, is a shorter label that stopped
+#: being true.  Anything outside this table has to be an echo the panel can genuinely afford.
+LABEL_ECHOES = {
+    "enable": ("advanced", "render"),
+    "ground.enable": ("ground",),
+    "ground.offset": ("ground",),
+    "ground.shadow": ("ground",),
+    "ground.ao": ("ground",),
+    "shadow.enable": ("shadow",),
+    "contact.enable": ("contact",),
+    "gtao.enable": ("gtao",),
+    "dfao.enable": ("dfao",),
+    "taa.enable": ("taa",),
+}
+
+
+def _echoing_words(label, title):
+    # type: (str, str) -> tuple
+    """Words ``label`` shares with the heading ``title``, matched on the stem.
+
+    The stem, not the word: "Light Colour" under "Lighting" repeats the heading exactly as
+    loudly as "Enable DFAO" under "DFAO", and a whole-word comparison would let the first one
+    through.  Two-letter fragments are left alone because "AO" is the name of the effect and no
+    heading is spelled that short.
+    """
+    head = set(re.findall(r"[a-z]+", title.lower()))
+    out = set()
+    for word in re.findall(r"[a-z]+", label.lower()):
+        if len(word) < 3:
+            continue
+        for top in head:
+            if len(top) >= 3 and (word == top or word.startswith(top) or top.startswith(word)):
+                out.add(word)
+    return tuple(sorted(out))
 
 
 class TableModelTest(unittest.TestCase):
@@ -234,8 +306,9 @@ class TableModelTest(unittest.TestCase):
             self.assertTrue(item.label.isascii(), item.name + " label is not ASCII")
             self.assertNotIn("\n", item.label)
             # The name column is the width of a short phrase, so a row that needs more words
-            # says them in its hint rather than truncating here.
-            self.assertLessEqual(len(item.label), 24,
+            # says them in its hint rather than truncating here.  22 is what the master switch
+            # costs, and every other row has to live inside the same measure.
+            self.assertLessEqual(len(item.label), params.LABEL_LIMIT,
                                  item.name + " label is too wide for the name column: "
                                  + item.label)
             seen = by_group.setdefault(item.group, {})
@@ -266,6 +339,109 @@ class TableModelTest(unittest.TestCase):
             self.assertEqual(params.hint(item.name), item.hint)
         self.assertEqual(len(by_group), len(params.ARP_GROUPS),
                          "a declared group has no row to name")
+
+    def test_a_hint_caps_every_token_the_panel_prints_in_caps(self):
+        """A tooltip that says "pcf fixed" sits under a combo that says PCF.
+
+        10.113 put the capitalisation of a stored token in ``ui.arp_strings.display_token``,
+        which is display only: ``SHADOW_MODE_CODE`` and ``format_value`` still answer ``pcf``,
+        and README's published choice cells stay lower case with them.  The prose was left
+        behind by that change, so the same row read the filter one way in the menu and another
+        way in the tooltip above it.  This asks the question of every hint against the tokens
+        the table actually stores, so a parameter added tomorrow arrives capped or fails here.
+        """
+        self.assertIn("pcf", HINT_CAPS_TOKENS, "the derivation stopped reading the token maps")
+        self.assertIn("gtao", HINT_CAPS_TOKENS, "the derivation stopped reading the group ids")
+        for item in params.ARP_PARAMS:
+            for token in sorted(HINT_CAPS_TOKENS):
+                lower = "(?<![0-9A-Za-z])" + re.escape(token) + "(?![0-9A-Za-z])"
+                self.assertIsNone(
+                    re.search(lower, item.hint),
+                    "%s hint spells the token %r in lower case, which is not how the panel "
+                    "prints it: %s" % (item.name, token, item.hint))
+
+    def test_a_hint_needs_no_manual_for_the_picture_it_moves(self):
+        """The tooltip is the only sentence a first-time reader gets, so it speaks in results.
+
+        Fourteen of them named the mechanism instead -- "depth map edge in texels", "exponent
+        on the hit falloff", "colour of the sky hemisphere" -- each of which is true and none of
+        which tells a person who has never read a shader what the slider does to the frame.  The
+        replacements stay inside ``HINT_LIMIT``, which is the same ceiling, so nothing here is
+        traded for length.
+        """
+        for item in params.ARP_PARAMS:
+            lowered = item.hint.lower()
+            for word in HINT_JARGON:
+                self.assertNotIn(word, lowered,
+                                 "%s hint still says %r, which is the mechanism and not the "
+                                 "picture: %s" % (item.name, word, item.hint))
+
+    def test_a_hint_never_names_a_row_by_its_storage_key(self):
+        """``ground.enable`` is what ``arp`` types; a tooltip that prints it is a log line.
+
+        A hint is read while the pointer hovers a slider, and a dotted key in that sentence is
+        the table talking to itself.  The panel prints the key somewhere else on purpose, next to
+        the label, precisely so the hint does not have to.
+        """
+        for item in params.ARP_PARAMS:
+            for key in params.ARP_PARAM_NAMES:
+                self.assertNotIn(key, item.hint,
+                                 "%s hint quotes the key %r instead of the name"
+                                 % (item.name, key))
+            match = re.search(r"[A-Za-z]+\.[A-Za-z]+", item.hint)
+            self.assertIsNone(match, "%s hint carries a dotted key: %s"
+                              % (item.name, item.hint))
+
+    def test_a_label_does_not_repeat_the_heading_printed_above_it(self):
+        """The section title sits on the row's top edge, so a label that restates it buys nothing.
+
+        Twenty-six of the fifty did -- "Ground Colour" under Ground Plane, "GTAO Radius" under
+        GTAO, "Contact Length" under Contact Shadow -- and the name column is about 118 pixels
+        wide, which is the whole cost of the repetition.  An echo has to be argued for in
+        ``LABEL_ECHOES`` rather than shipped, and the argument is checked to still be true, so a
+        label that stops echoing cannot leave a dead allowance behind.
+        """
+        dead = sorted(set(LABEL_ECHOES) - set(params.ARP_PARAM_NAMES))
+        self.assertEqual([], dead, "an echo allowance names a row the table no longer has")
+        for item in params.ARP_PARAMS:
+            title = params.GROUP_TITLES[item.group]
+            echo = _echoing_words(item.label, title)
+            allowed = LABEL_ECHOES.get(item.name, ())
+            self.assertEqual((), tuple(word for word in echo if word not in allowed),
+                             "%s label %r repeats its heading %r; drop the echoed word or "
+                             "say in LABEL_ECHOES what the row would lose"
+                             % (item.name, item.label, title))
+            if allowed:
+                self.assertTrue(echo, "the allowance for %s hides no echo any more" % item.name)
+
+    def test_a_renamed_label_still_names_the_thing_the_row_moves(self):
+        """Three labels were cut to width and lost the fact that made the row findable.
+
+        ``History Clamp`` sat beside ``History Weight`` in the same section and described the
+        wrong half of its own row -- the control clamps the candidate colour, not the history --
+        and ``Contact Steps`` next to ``Contact Start`` is two rows a reader takes for one knob
+        asked twice.  ``Ground Offset`` read as a shift when it is a height.  The master switch is
+        pinned here too because it is the row that sets ``LABEL_LIMIT``: a label narrowed to the
+        word "Pipeline" says nothing a person who has not read the contract can use.
+        """
+        self.assertEqual("Colour Clamp", params.label("taa.clamp"))
+        self.assertEqual("Ground Height", params.label("ground.offset"))
+        self.assertEqual("Start Distance", params.label("contact.min_distance"))
+        self.assertEqual("Enable Advanced Render", params.label(params.MASTER_KEY))
+        self.assertEqual(params.LABEL_LIMIT, len(params.label(params.MASTER_KEY)),
+                         "the master switch sets the label ceiling; a wider name is a heading, "
+                         "and the heading is already printed above the row")
+        self.assertNotEqual(params.label("taa.history").split()[0],
+                            params.label("taa.clamp").split()[0],
+                            "two TAA rows opening on the same word read as one knob twice")
+        self.assertNotEqual(params.label("contact.steps").split()[-1],
+                            params.label("contact.min_distance").split()[-1],
+                            "two contact rows ending on the same word differ by a letter or two")
+        for key in ("taa.clamp", "ground.offset", "contact.min_distance"):
+            self.assertNotIn("history clamp", params.hint(key).lower())
+            self.assertNotIn("contact start", params.hint(key).lower())
+            self.assertNotIn("ground offset", params.hint(key).lower())
+
 
     def test_defaults_are_legal_for_their_own_range(self):
         for item in params.ARP_PARAMS:
@@ -868,7 +1044,7 @@ class GateTableTest(unittest.TestCase):
             self.assertFalse(params.is_inert(name, state), name)
             self.assertEqual("", params.gate_reason(name, state), name)
         for name in both:
-            self.assertEqual("no effect while Shadow Filter (shadow.mode) is pcf, not "
+            self.assertEqual("no effect while Filter (shadow.mode) is pcf, not "
                              + ("vsm" if name.startswith("shadow.vsm") else "pcss"),
                              params.gate_reason(name, state), name)
 
@@ -893,13 +1069,13 @@ class GateTableTest(unittest.TestCase):
             state["shadow.mode"] = mode
             shadow = set(name for name in params.inert_names(state) if name.startswith("shadow."))
             self.assertEqual(set(blocked), shadow, mode)
-        self.assertEqual("no effect while Shadow Filter (shadow.mode) is pcf, not vsm",
+        self.assertEqual("no effect while Filter (shadow.mode) is pcf, not vsm",
                          params.gate_reason("shadow.vsm_blur", base))
-        self.assertEqual("no effect while Shadow Filter (shadow.mode) is pcf, not pcss",
+        self.assertEqual("no effect while Filter (shadow.mode) is pcf, not pcss",
                          params.gate_reason("shadow.blocker", base))
         vsm = dict(base)
         vsm["shadow.mode"] = "vsm"
-        self.assertEqual("no effect while Shadow Filter (shadow.mode) is vsm, not pcf or pcss",
+        self.assertEqual("no effect while Filter (shadow.mode) is vsm, not pcf or pcss",
                          params.gate_reason("shadow.bias", vsm))
         # Two rows survive every filter: the tap count because the blur is compiled per count,
         # the normal offset because it moves the receiver before the modes part company.
@@ -1079,7 +1255,7 @@ class GateTableTest(unittest.TestCase):
         self.assertTrue(params.gate_reason("ground.color", state).endswith(
             params.gate_clause(gate, state)), "the clause is the head of the reason")
         vsm = params.gates("shadow.vsm_blur")[0]
-        self.assertEqual("Shadow Filter (shadow.mode) is pcf, not vsm",
+        self.assertEqual("Filter (shadow.mode) is pcf, not vsm",
                          params.gate_clause(vsm, state))
         no_terms = self._state(enable=True, **{"gtao.enable": False, "dfao.enable": False,
                                                "contact.enable": False})
