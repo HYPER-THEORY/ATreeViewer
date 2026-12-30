@@ -3463,10 +3463,13 @@ class ArpPanelHygieneTest(unittest.TestCase):
         except SyntaxError:
             return False
         for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom):
-                if str(node.module or "").split(".")[-1] == "arp_strings":
+            if isinstance(node, (ast.ImportFrom, ast.Import)):
+                # ``from . import arp_strings`` carries no module string at all -- the package
+                # is implicit and the name lives in the alias list.  Reading only node.module
+                # made the panel's real import invisible and put the gates back to skipping.
+                base = str(node.module or "") if isinstance(node, ast.ImportFrom) else ""
+                if base.split(".")[-1] == "arp_strings":
                     return True
-            elif isinstance(node, ast.Import):
                 if any(str(a.name).split(".")[-1] == "arp_strings" for a in node.names):
                     return True
         return False
