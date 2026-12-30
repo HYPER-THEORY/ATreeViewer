@@ -239,6 +239,17 @@ ROW_INDENT = (arp_sections.BAR_W + arp_sections.MARK_EDGE + arp_sections.LEVEL_S
 MARK_PX = 14
 #: A colour picker's chip is a value readout, so it takes the mark's box and no more.
 SWATCH_PX = 16
+#: The width of every number field the panel fixes, in logical pixels.  A float row used to
+#: take its field's width from that field's own ``sizeHint``, which is a function of
+#: :func:`_spin_places` -- measured on the secondary screen at DPR 1.0: 110 px at one decimal
+#: place, 116 at two, 123 and 129 at three.  Twenty eight float rows therefore opened their
+#: boxes at four different x while their right edges all sat on 589.  133 is the colour row's
+#: component box: the widest numeric box on the panel whose contents a table entry cannot
+#: outgrow (a colour is three digits and a point), so a float field pinned to it matches that
+#: box and, because both rows end in the same reset mark, shares its right edge with the row's
+#: Z box.  A direction row is left alone: ``AXIS_LIMIT`` makes its own box 144 px wide, and
+#: that row's fit is a separate change.
+NUMBER_FIELD_W = 133
 #: Direction components are edited as plain numbers.  ``params`` refuses a zero vector and
 #: ``abi`` normalises, so the widget needs no bound tighter than "finite and typeable".
 AXIS_LIMIT = 16.0
@@ -373,8 +384,15 @@ INERT_SUMMARY_TITLE = "Inert now: "
 #: then have one cause each, and grouping them by their nearest gate would hide the fact a
 #: person actually needs: the pipeline itself is not running.  The sentence also states the
 #: one thing a dim row cannot say for itself -- that it is still editable on purpose.
+#:
+#: The switch is named through slots rather than spelled out, because its name belongs to
+#: ``params`` and this file is a view of it.  The literal this replaces read
+#: "Enable Advanced Render Pipeline (enable)": the row on the panel says "Enable Advanced
+#: Render", and "Advanced Render Pipeline" is the heading of the section that row sits under
+#: (``params.GROUP_TITLES``).  A note that sends a person to a row by name has to print the
+#: name that row wears.
 MASTER_OFF_NOTE = (
-    "Nothing on this panel has an effect yet: Enable Advanced Render Pipeline (enable), the"
+    "Nothing on this panel has an effect yet: {0} ({1}), the"
     " first row here, leaves the viewport with the shipped pipeline. The rows below stay"
     " editable so a value can be set before the switch that reads it is turned on."
 )
@@ -401,7 +419,7 @@ def gate_summary(state: Dict[str, Any]) -> str:
     if not blocked:
         return ""
     if not module.gate_value(module.MASTER_KEY, state):
-        return MASTER_OFF_NOTE
+        return MASTER_OFF_NOTE.format(module.label(module.MASTER_KEY), module.MASTER_KEY)
     owners: List[Tuple[str, List[str]]] = []
     for name in blocked:
         gate = module.primary_gate(name, state)
