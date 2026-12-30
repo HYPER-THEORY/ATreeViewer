@@ -207,7 +207,8 @@ MIN_WINDOW_W = 828
 #: longest label the copy pass left behind) and parked the master row as debt for it -- which put
 #: the guard in front of a decision the product had already made and measured: ``enable`` reads
 #: "Enable Advanced Render" at 22 characters, the row that sets ``params.LABEL_LIMIT``, and its
-#: advance is 131 px inside a 148 px name column, so nothing clips.  A second ceiling in a test
+#: advance is 131 px inside the ``advanced_render.ROW_LABEL_W`` name column, so nothing clips.
+#: A second ceiling in a test
 #: file is the same fault rule 3 bans for a width: two authorities, one column.  What this file
 #: guards instead is the consequence that a ceiling cannot express -- that every label the panel
 #: prints still fits the column in pixels, and that the table's own ceiling is still being obeyed.
@@ -228,7 +229,8 @@ PROSE_LABEL_LIMIT = 0
 #: with something in it rather than passing vacuously over an empty one.
 RADIUS_DECLARATIONS = 52
 #: The narrowest floor a numeric field may be given.  Measured 2026-12-30: the panel's
-#: ``_ARPSpinBox`` widgets all report ``minimumWidth() == 0`` and are then painted between
+#: ``_ARPSpinBox`` widgets -- the field class the merged tree replaces with ``_ARPField`` --
+#: all report ``minimumWidth() == 0`` and are then painted between
 #: 110 and 144 px wide depending on how many decimals the row asks for, so "one size" is not
 #: a claim about today -- it is a claim about a floor.  96 sits below every box the panel
 #: draws now and above the width at which ``-16.000`` stops fitting, so it cannot be met by
@@ -878,8 +880,9 @@ def _spin_arrow_painting():
     Two different questions, because the tree answered them differently twice in one day:
     ``icons.ThemedDoubleSpinBox`` was added with a ``paintEvent`` for exactly this defect, and
     no product panel constructs it -- measured 2026-12-30, every one of the 40 numeric fields on
-    the live Advanced Render panel is still an ``_ARPSpinBox``, which overrides ``wheelEvent``
-    and nothing else.  A guard that only asked the first question would have gone green on the
+    the defect-era panel was still an ``_ARPSpinBox``, which overrides ``wheelEvent``
+    and nothing else; the merged tree names those roles ``_ARPField`` and ``_ARPCell`` instead.
+    A guard that only asked the first question would have gone green on the
     commit that did not fix the panel.
 
     The second question has to be answered over the class *graph* rather than over each class body:
@@ -1058,9 +1061,11 @@ def _prose_key(text: str) -> str:
 def _numeric_floor_groups(payload):
     """``{role: {field: minimumWidth}}`` for the two jobs a numeric box does on this panel.
 
-    A row's single value field and a colour row's three axis cells are both ``_ARPSpinBox``
-    widgets, but they cannot share one width: the value column is one box per row against a
-    148 px label, and an axis cell is one third of a group that has to fit the same room.
+    A row's single value field (``_ARPField``) and a colour row's three axis cells
+    (``_ARPCell`` inside the ``_VectorField`` composite) were one ``_ARPSpinBox`` class when
+    this split was measured, but they cannot share one width: the value column is one box per
+    row against the ``advanced_render.ROW_LABEL_W`` label column, and an axis cell is one
+    third of a group that has to fit the same room.
     Measured 2026-12-30 on an unmapped window -- 28 value fields painted 110, 116, 123 and 129 px
     and 12 axis cells painted 135, 136 and 144 px, every one of them at ``minimumWidth() == 0`` --
     so today the two roles are not even distinguishable in the layout, and an axis cell is
@@ -1378,7 +1383,7 @@ class RowLabelLengthTest(_Guard):
         An earlier revision of this guard pinned its own ceiling at 17 characters and parked the
         master row against it, while ``params.py`` was shipping ``LABEL_LIMIT = 22`` with a comment
         naming that row as the reason for the number and ``test_advrender_params.py`` asserting the
-        two are equal.  The guard was not wrong about the pixels -- 131 px inside a 148 px column
+        two are equal.  The guard was not wrong about the pixels -- 131 px inside the name column
         does not clip -- it was wrong about who owns the decision, and a suite that quietly keeps
         its own stricter copy of a product constant is how a ruling ends up argued in two places at
         once.  So this asserts that the ceiling this file reads is the table's, and that no name in
@@ -1414,12 +1419,13 @@ class RowLabelLengthTest(_Guard):
         """The pixel half of the same rule, measured on the glyphs and not on the widget.
 
         A label handed ``setFixedWidth`` reports its own minimum hint as exactly that width no
-        matter what it contains, so the hint cannot answer whether the words fit -- measured
-        2026-12-30, all 50 name labels report a hint of 148 px, the longest of them 22
-        characters.  What fits is ``fontMetrics().horizontalAdvance`` against the column, which
-        is the number a person's eye is given: the widest is ``enable`` at 131 px inside
-        ``ROW_LABEL_W`` = 148 px, so nothing is cut today and a row that gets reworded past the
-        column fails here rather than in a screenshot.
+        matter what it contains, so the hint cannot answer whether the words fit -- all 50 name
+        labels report a hint equal to the column, the longest of them 22 characters.  What fits
+        is ``fontMetrics().horizontalAdvance`` against the column, which is the number a
+        person's eye is given: the widest is ``enable`` at 131 px inside
+        ``advanced_render.ROW_LABEL_W`` -- the constant this gate reads live as
+        ``payload["label_width_constant"]`` -- so nothing is cut today and a row that gets
+        reworded past the column fails here rather than in a screenshot.
         """
         payload = self.live()
         column = payload["label_width_constant"]
@@ -1839,7 +1845,7 @@ class WheelIgnoringControlTest(_Guard):
             "wheel", keys,
             "editable controls built without a wheel door: %s -- the fix is a subclass "
             "overriding wheelEvent with event.ignore() and Qt.StrongFocus, which is what "
-            "_ARPSpinBox, material_editor._SpinBox and icons.ThemedComboBox already do"
+            "_ARPField, material_editor._SpinBox and icons.ThemedComboBox already do"
             % (detail or "none"))
 
 
@@ -2114,10 +2120,11 @@ class PaintedArrowTest(_Guard):
         sub-control the sheet names -- and hands the drawing to the widget.  A painting spin
         class now exists (``icons.ThemedDoubleSpinBox``, added for this defect), so the
         remaining way to fail is the quiet one: build the panel out of the other class.
-        Measured 2026-12-30 on the live docked panel, all 40 numeric boxes -- the 28 single-spin
-        rows and the 12 axis fields of the four XYZ rows -- report ``_ARPSpinBox``, which
-        overrides ``wheelEvent`` and has no ``paintEvent``, and ``ThemedDoubleSpinBox`` is
-        constructed by no product file at all, only by a test.  The parked entry was that routing,
+        Measured 2026-12-30 on the defect-era docked panel, all 40 numeric boxes -- the 28
+        single-spin rows and the 12 axis fields of the four XYZ rows -- reported
+        ``_ARPSpinBox``, which overrides ``wheelEvent`` and has no ``paintEvent``, and
+        ``ThemedDoubleSpinBox`` was constructed by no product file at all, only by a test.  The
+        parked entry was that routing,
         not the glyph, and the class-name read is what makes the difference visible: a guard that
         only asked whether a painting spin class exists would have gone green on the commit that
         left this panel exactly as broken as it was.

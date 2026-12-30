@@ -1626,9 +1626,10 @@ class Harness(object):
             "theme": {"qss_bytes": len(self.qss or ""),
                       "palette_applied": self.palette is not None,
                       # The platform plugin also picks the base QStyle, and the style is what
-                      # decides a spin box's arrow column: the same panel measures 707 px wide
-                      # under offscreen where it measures 617 px under windows.  Both numbers
-                      # arrive through a QStyleSheetStyle, so the plugin name is recorded too
+                      # decides a spin box's arrow column: the same panel answers 593 px wide
+                      # under offscreen where it answers 468 px under windows -- the pair
+                      # CONTRACT.md 10.115 reads off this tree.  Both numbers arrive through a
+                      # QStyleSheetStyle, so the plugin name is recorded too
                       # and a run on the wrong plugin cannot be read as a layout change.
                       "style": str(self.app.style().metaObject().className()),
                       "platform_name": str(self.app.platformName()),
