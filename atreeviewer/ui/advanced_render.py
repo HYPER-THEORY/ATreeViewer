@@ -77,6 +77,21 @@ Sections come from the table, not from a list here
     Folding costs a row nothing it already had -- the indent, the band and the right edge belong
     to the row, so a shut section is the same list with the lines taken out.
 
+A row's name on screen, and its name to a screen reader
+    The two are deliberately not the same string.  The column prints ``params.label`` in the one
+    or two words the 150 px measure holds, and the heading above the block finishes the sentence --
+    "Power" under ``GTAO`` is the copy the owner pinned and
+    :mod:`tests.test_advrender_shading` defends.  A heading is pixels, so it reaches nobody who
+    cannot see it, and :meth:`AdvancedRenderTab._add_row` used to hand ``setAccessibleName`` the
+    same bare label: the tree carried three sliders called Power, three marks called Reset Power,
+    two each of Radius, Resolution, Samples and Steps, and forty number fields called nothing.
+    :func:`accessible_row_name` therefore composes the block into the *name* -- "Power, GTAO",
+    "Reset Power, GTAO", "Power value, GTAO" -- and drops the clause where the label already spells
+    the heading out, so "Enable GTAO" stays "Enable GTAO".  Nothing visible moves: the clause is a
+    comma clause on a string no widget paints, and
+    :meth:`tests.test_advrender_panel.TestAccessibleNamesCarryTheirBlock.test_the_visible_column_still_prints_the_bare_label`
+    is what keeps it that way.
+
 One line per row, and what that costs
     A row is :data:`ROW_INDENT` of heading air, a :data:`ROW_LABEL_W` name column, the
     controls and the way back, all inside a :data:`ROW_BAND_H` band, and it never wraps.  The
@@ -456,6 +471,93 @@ def reset_fold_memory() -> None:
 def row_object_name(name: str) -> str:
     """The object name one parameter's row carries, so a test can find it by key."""
     return "arpRow_" + ascii_slug(name)
+
+
+#: The clause separator an accessible name uses between a control's words and the block it
+#: lives in.  :meth:`atreeviewer.ui.arp_sections.SectionHeading._name_for` already joins a
+#: heading's facts with commas -- ``"GTAO subsection, expanded, 6 rows"`` -- so the rows read
+#: out in the same voice as the headings they hang under.
+A11Y_JOIN = ", "
+
+#: The shortest word the echo check counts.  Three is where an effect's own initialism starts
+#: (``AO`` names a technique, it does not spell out a heading), and it is the same cut
+#: ``tests/test_advrender_shading.section_anchor`` uses; the panel and that guard describe one
+#: echo and have to measure it identically.
+A11Y_ECHO_MIN = 3
+
+
+def name_words(text: str) -> list:
+    """The lower case alphabetic words of ``text``, dropping anything shorter than three.
+
+    A word list and not a substring test, because "Light Colour" names the "Lighting" section
+    through a stem and not through an exact match, and a plain ``in`` would also read
+    "Range" as an echo of "Arrange" on some future row.  Accents and digits end a word, which
+    keeps "Anti-Aliasing" to ``["anti", "aliasing"]``.
+    """
+    words: List[str] = []
+    run = ""
+    for char in str(text).lower():
+        if char.isalpha() and char.isascii():
+            run += char
+        else:
+            if len(run) >= A11Y_ECHO_MIN:
+                words.append(run)
+            run = ""
+    if len(run) >= A11Y_ECHO_MIN:
+        words.append(run)
+    return words
+
+
+def names_section(label: str, section: str) -> bool:
+    """Whether ``label`` already spells out ``section``, in which case the name need not.
+
+    Stem matching in either direction, again exactly like the guard's anchor: "Enable DFAO"
+    carries "DFAO" and "Tone Curve" carries "Tone Mapping".  A row that says where it is needs
+    no clause repeated after it.
+    """
+    if not section:
+        return False
+    label_words = name_words(label)
+    for top in name_words(section):
+        for word in label_words:
+            if word == top or word.startswith(top) or top.startswith(word):
+                return True
+    return False
+
+
+def accessible_row_name(label: str, section: str = "", prefix: str = "",
+                        qualifier: str = "") -> str:
+    """The accessible name of one control of one row: its words, then the block it lives in.
+
+    A sighted person reads ``Power`` under the ``GTAO`` heading and knows which power it means.
+    A screen reader is handed the name with no heading around it, so three rows named Power
+    arrive as one control read three times -- the defect, which is not a copy problem and is
+    not fixed by the heading.  This composes the section into the *name* while
+    :data:`ROW_LABEL_W` and ``params.label`` keep the *column* at the one word the owner
+    measured it for; :func:`section_anchor`'s ruling in
+    :mod:`tests.test_advrender_shading` says the visible half is already right, and nothing
+    here contradicts it.
+
+    ``prefix`` is the verb that comes off the same mark ("Reset ", "Pick "), ``qualifier`` the
+    word that separates a row's twins -- a float's number box from its slider, one component of
+    a vector from the next.  The clause is dropped when the row's own label already says it.
+    """
+    words = "{0}{1}{2}".format(prefix, label, qualifier)
+    if names_section(words, section) or not section:
+        return words
+    return words + A11Y_JOIN + str(section)
+
+
+def row_section(heading: str = "", title: str = "") -> str:
+    """The block name a row's accessible names carry: its own sub-heading, else its section.
+
+    ``_build_rows`` prints a sub-heading per algorithm group and skips it when the section
+    heading already *is* that group's title, so the innermost printed heading is ``title`` for a
+    folded row and ``heading`` for the three standalone sections.  Either way it is the words a
+    sighted reader has above the row, which is what the name has to hand to a reader who does
+    not have them.
+    """
+    return str(title or heading or "")
 
 
 # ---------------------------------------------------------------- gate lane
@@ -1329,6 +1431,9 @@ class AdvancedRenderTab(QWidget):
         layout.setContentsMargins(ROW_INDENT, ROW_VPAD, 0, ROW_VPAD)
         layout.setSpacing(theme.SPACING // 2)
         row.host = host
+        # The block this row's accessible names have to carry.  The visible column keeps
+        # ``spec.label`` alone; see :func:`accessible_row_name` for why the two diverge.
+        section = row_section(heading, title)
 
         tip = arp_strings.tip(row_sentence(spec.name, spec))
         # The fallback goes through the same door: a row with no hint still shows its name,
@@ -1349,16 +1454,20 @@ class AdvancedRenderTab(QWidget):
             # check box that repeats its row's label is the shape the hygiene sweep in
             # ``tests/test_ui_docks.py`` exists to refuse.
             check = QCheckBox(host)
-            check.setAccessibleName(spec.label)
+            check.setAccessibleName(accessible_row_name(spec.label, section))
             check.setToolTip(arp_strings.tip(tip or spec.label))
             check.toggled.connect(lambda _on=False, n=spec.name: self._on_changed(n))
             row.check = check
             layout.addWidget(check, 0, Qt.AlignVCenter)
         elif spec.kind == module.FLOAT:
             spin = self._make_double_spin(spec, host)
+            # A float row hands the same number to a slider and to a box, so the two need one
+            # word between them or a reader hears "Intensity" twice on one line.  The box is
+            # where a value is typed, so it is the "value" of the row.
+            spin.setAccessibleName(accessible_row_name(spec.label, section, qualifier=" value"))
             slider = _ARPSlider(Qt.Horizontal, host)
             slider.setRange(0, _steps_for(spec.minimum, spec.maximum, spec.step))
-            slider.setAccessibleName(spec.label)
+            slider.setAccessibleName(accessible_row_name(spec.label, section))
             slider.setToolTip(arp_strings.tip(tip or "{0} in {1}..{2}".format(
                 spec.label, spec.minimum, spec.maximum)))
             row.spin = spin
@@ -1376,6 +1485,7 @@ class AdvancedRenderTab(QWidget):
                 # the data is what the panel reads back, so the caps lane can only ever touch
                 # the screen (10.113's fifth clause).
                 combo.addItem(arp_strings.display_value(spec.name, int(choice)), int(choice))
+            combo.setAccessibleName(accessible_row_name(spec.label, section))
             row.combo = combo
             layout.addWidget(combo, 1)
         elif spec.kind == module.MODE:
@@ -1385,6 +1495,7 @@ class AdvancedRenderTab(QWidget):
                 # 10.113 asks for: ``shadow.mode`` has to read ``PCF`` the way its own heading reads
                 # ``GTAO``, and the value the session stores has to stay ``pcf``.
                 combo.addItem(arp_strings.display_token(str(choice)), str(choice))
+            combo.setAccessibleName(accessible_row_name(spec.label, section))
             row.combo = combo
             layout.addWidget(combo, 1)
         elif spec.kind == module.DIRECTION:
@@ -1402,6 +1513,14 @@ class AdvancedRenderTab(QWidget):
             triple.setObjectName("arpVector_" + ascii_slug(spec.name))
             row.field = triple
             row.axes = triple.fields()
+            # The widget names its own cells by ordinal, which is right for a widget that is not
+            # yet in a row.  Here the row knows which axis each cell is and which block it sits
+            # in, so the panel overwrites those names with the same composed form its colour rows
+            # carry -- ``Direction X, Lighting`` -- and the two vector families read alike to a
+            # screen reader.  Nothing painted changes: an accessible name is never drawn.
+            for axis, cell in zip(AXIS_NAMES, triple.fields()):
+                cell.setAccessibleName(
+                    accessible_row_name(spec.label, section, qualifier=" " + axis))
             layout.addWidget(triple, 1)
             # Defect 7's column claim, kept on the triple route: a direction row wears a
             # swatch-width spacer where a colour row's picker chip sits, so every vector field
@@ -1421,7 +1540,8 @@ class AdvancedRenderTab(QWidget):
             field.setObjectName("arpVector_" + ascii_slug(spec.name))
             field.setToolTip(arp_strings.tip(tip or spec.label))
             for axis, cell in zip(AXIS_NAMES, field.cells):
-                cell.setAccessibleName("{0} component of {1}".format(axis, spec.label))
+                cell.setAccessibleName(
+                    accessible_row_name(spec.label, section, qualifier=" " + axis))
                 cell.setToolTip(arp_strings.tip(tip or spec.label))
                 cell.valueChanged.connect(
                     lambda _value=0.0, n=spec.name: self._on_changed(n))
@@ -1433,7 +1553,8 @@ class AdvancedRenderTab(QWidget):
             swatch.setAutoRaise(True)
             swatch.setFocusPolicy(Qt.NoFocus)
             swatch.setFixedSize(SWATCH_PX + 6, ROW_BAND_H)
-            swatch.setAccessibleName("Pick {0}".format(spec.label))
+            swatch.setAccessibleName(
+                accessible_row_name(spec.label, section, prefix="Pick "))
             swatch.clicked.connect(
                 lambda _checked=False, n=spec.name: self._on_pick_color(n))
             row.swatch = swatch
@@ -1447,7 +1568,7 @@ class AdvancedRenderTab(QWidget):
             row.tips.append((widget, arp_strings.tip(widget.toolTip())))
         if row.swatch is not None:
             row.tips.append((row.swatch, arp_strings.tip(row.swatch.toolTip())))
-        row.reset = self._make_reset(spec, host)
+        row.reset = self._make_reset(spec, host, section)
         layout.addWidget(row.reset, 0)
         (into or self.host.layout()).addWidget(host)
         self._rows[spec.name] = row
@@ -1523,13 +1644,18 @@ class AdvancedRenderTab(QWidget):
                 lambda _value=0.0, n=spec.name: self._on_changed(n))
         return triple
 
-    def _make_reset(self, spec: Any, parent: QWidget) -> QToolButton:
+    def _make_reset(self, spec: Any, parent: QWidget, section: str = "") -> QToolButton:
         """The row's way back, named to a screen reader and showing its target in words.
 
         The tooltip carries the table's own spelling of the default -- ``display_value``, which is
         :func:`params.format_value` with the caps :mod:`.arp_strings` says a token wears on screen --
         rather than a hand-written number, so the promise the mark makes is the promise the table
         keeps and the row keeps the same word for the value twice.
+
+        The name leads with ``Reset`` because that is the handle the sweeps in
+        :mod:`tests.test_ui_docks` find a mark by, and it carries the section the same way the
+        row's control does: three marks called "Reset Power" are three ways back to three
+        different values, and the words "Reset Power" say which none of them.
         """
         button = QToolButton(parent)
         button.setObjectName("arpReset_" + ascii_slug(spec.name))
@@ -1539,7 +1665,7 @@ class AdvancedRenderTab(QWidget):
         button.setAutoRaise(True)
         button.setFocusPolicy(Qt.NoFocus)
         button.setFixedSize(MARK_PX + 8, ROW_BAND_H)
-        button.setAccessibleName("Reset {0}".format(spec.label))
+        button.setAccessibleName(accessible_row_name(spec.label, section, prefix="Reset "))
         # The number is the table's own default rather than a hand-written one, so the promise
         # the mark makes is the promise the table keeps.  "the value the parameter table
         # declares" was the mechanism speaking; a person needs the outcome, which is "default".
