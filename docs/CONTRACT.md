@@ -9265,7 +9265,7 @@ corners anywhere"。一条没人喂的规则不是证据（10.23），所以本�
 （`atreeviewer/ui/theme.py:30`，17 个 role、10 个不同的 hex）是 `build_qss()` 唯一的取色处，
 一个不在其中的 hex 不从任何 role 派生，因此换 accent 时它不跟着走，`apply_theme` 重建那一遍
 也碰不到它——它是一块面板私藏的颜色。`966f441` 上的实测支持把这条写成硬门禁，但两半的成色不同：
-`atreeviewer/ui/` 的 13 个文件里有 27 条样式串，其中 18 条写了 `border-radius`，每一条读到的都是
+`atreeviewer/ui/` 的 7 个文件里有 27 条样式串，其中 18 条写了 `border-radius`，每一条读到的都是
 `0`（`theme.py` 自己的 12 条、其余五个面板文件共 6 条），所以圆角那一半今天有 18 个活样本；而颜色那一半
 是空的——这 27 条里没有一个 hex 字面量，颜色全从 `PALETTE` 插值进去，于是"表外颜色为零"目前
 是一句没有反例也没有例证的话（10.23），本节留着它是因为它便宜且防的是下一次有人直接写 `#ff8800`，
@@ -9654,20 +9654,20 @@ hidden 0、body 614x2560，与第一段那张表逐字对得上。图上看：`f
 面板整体答 `minimumSizeHint` **48 px**，同一时刻它最宽的一行要 **614 px**（`light.dir`）。于是任何
 问"这块面板至少要多宽"的东西——dock、splitter、截图工具——拿到的都是 48，缺陷对读者是隐形的。
 
-**地板从量出来的 demand 推出来，代码里不许出现 614 这个字面量。**
+**地板从量出来的 demand 推出来，代码里不许出现 432 这个字面量。**
 `AdvancedRenderTab.row_floor_width()`（`atreeviewer/ui/advanced_render.py`）读的是
 `host.minimumSizeHint().width()`——面板此刻真正装着的行的宽度，含正在显示的那条 note——再加上
 滚动区自己吃掉的部分：`2 * frameWidth()`（本面板 `NoFrame` + `border: none`，实测 0）与
 `verticalScrollBar().sizeHint().width()`（主题给的是 12，实测 12）。写死的数字会在下一次改动里
 变成谎话：dev8 正在把 `light.dir` 那一行改成矢量控件，本节的地板必须跟着 demand 一起降下来，
-而不是把 614 留在原地继续占地方。方向也是单边安全的：宁可多留 12 px，少留 12 px 就又是裁剪。
+而不是把 432 留在原地继续占地方。方向也是单边安全的：宁可多留 12 px，少留 12 px 就又是裁剪。
 
 **地板写在滚动区上，不是写在 dock 上。** 这样帧、竖向滚动条、tab 自己的 24 px 留白都由 Qt 的布局
-加总，而不是在这里猜。实测链条：demand 614 → `scroll.minimumWidth()` 626 → 面板
-`minimumSizeHint()` 650 → dock 650。一个 top-level 的布局约束是 `SetMinimumSize`，所以对它
-`resize(300)` 的结果不是"300 px 里画一半"，而是**这次 resize 被拒绝**：面板停在 650，视口停在 614，
+加总，而不是在这里猜。实测链条：demand 432 → `scroll.minimumWidth()` 444 → 面板
+`minimumSizeHint()` 468 → dock 468。一个 top-level 的布局约束是 `SetMinimumSize`，所以对它
+`resize(300)` 的结果不是"300 px 里画一半"，而是**这次 resize 被拒绝**：面板停在 468，视口停在 432，
 一行都不掉。`DockManager._apply_content_floor` 保留为兜底——它管的是那些自己不写地板的面板，以及
-面板从内部看不见的 dock 边框；对已经自己写了地板的 ARP 面板，`_floor_base` 记回的就是同一个 626，
+面板从内部看不见的 dock 边框；对已经自己写了地板的 ARP 面板，`_floor_base` 记回的就是同一个 444，
 `max` 之后这一遍什么都不改。
 
 **裸面板的实测（`py -3.11 tools/arp_ui_shot.py --widths 300,360,420,473 --height 780 --full
@@ -9675,10 +9675,10 @@ hidden 0、body 614x2560，与第一段那张表逐字对得上。图上看：`f
 
 | 请求宽度 | 地板前 viewport | 地板前 over viewport | 地板后 viewport | 地板后 over viewport | 地板后交付尺寸 |
 |---|---|---|---|---|---|
-| 300 | 264 | **32/50** | 614 | **0/50** | 650x780（拒绝） |
-| 360 | 324 | **4/50** | 614 | **0/50** | 650x780（拒绝） |
-| 420 | 384 | **4/50** | 614 | **0/50** | 650x780（拒绝） |
-| 473 | 437 | **4/50** | 614 | **0/50** | 650x780（拒绝） |
+| 300 | 264 | **32/50** | 432 | **0/50** | 468x780（拒绝） |
+| 360 | 324 | **4/50** | 432 | **0/50** | 468x780（拒绝） |
+| 420 | 384 | **4/50** | 432 | **0/50** | 468x780（拒绝） |
+| 473 | 437 | **4/50** | 437 | **0/50** | 473x780（接受） |
 
 `viewport = W - 36` 那条关系（10.114）仍然成立，只是它现在作用在被拒绝之后的 W 上。四张
 `view_w*.png` 字节相同（sha256 `19762fc71c3e702c...`），因为四个请求都被拒成了同一个尺寸；
@@ -9687,25 +9687,26 @@ hidden 0、body 614x2560，与第一段那张表逐字对得上。图上看：`f
 比 demand 的旧口径，它现在读作"这个请求被拒了"，而不是"这些行被切了"；判裁剪的是
 `over viewport` 与 `clipped_right`，两者归零。
 
-**装进 dock 的四种布局（4 块面板真实挂载，`cache/floor_probe_dock.py` 与
-`cache/floor_probe_raised.py`，`mapped False`，副屏 DPR 1.0）：**
+**装进 dock 的四种布局（4 块面板真实挂载，逐模式走 `set_layout_mode` 的一次性探针——草稿且未跟踪，
+同本节其余探针一样；`mapped False`，副屏 DPR 1.0。tabs 档里那组 828 / 468 / 444 / 432 由
+`tests/test_arp_ui_rules.py` 在树上活量守住）：**
 
 | 窗口 | 布局 | 窗口实际宽 | viewport dock | ARP dock | ARP viewport | 行被切 |
 |---|---|---|---|---|---|---|
-| 1280x800 | tabs | 1280 | 629 | 650 | 614 | 0 |
-| 1280x800 | split_h | **1623** | 360 | 650 | 614 | 0 |
-| 1280x800 | split_v | **1623** | 972 | 650 | 614 | 0 |
-| 1280x800 | grid | **1623** | 634 | 650 | 614 | 0 |
-| 900x700 | tabs | **1010** | 360 | 650 | 614 | 0 |
+| 1280x800 | tabs | 1280 | 806 | 473 | 437 | 0 |
+| 1280x800 | split_h | **1441** | 360 | 468 | 432 | 0 |
+| 1280x800 | split_v | 1280 | 806 | 473 | 437 | 0 |
+| 1280x800 | grid | 1280 | 473 | 468 | 432 | 0 |
+| 900x700 | tabs | 900 | 431 | 468 | 432 | 0 |
 
-每一格里再对 ARP dock 显式 `resizeDocks(..., 300)`，交付仍是 650：dock 拒绝尺寸，而不是把行画到
+每一格里再对 ARP dock 显式 `resizeDocks(..., 300)`，交付仍是 468：dock 拒绝尺寸，而不是把行画到
 边框外面。代价写清楚——地板是真的地板，它会顶到窗口最小值：四块面板同开时
-`window.minimumSizeHint()` 是 `1010x240`，而三条链把地板排成一行的 `split_h` 会让 Qt 把窗口从
-1280 自己长到 1623。这是"安静地裁掉控件"换成的另一件事：**尺寸说不**。前者用户看不见，后者
+`window.minimumSizeHint()` 是 `828x302`，而三条链把地板排成一行的 `split_h` 会让 Qt 把窗口从
+1280 自己长到 1441。这是"安静地裁掉控件"换成的另一件事：**尺寸说不**。前者用户看不见，后者
 用户躲得开（收起一块 tab，10.42 的 `close_tab` 就是这条退路）。
 
 **被挤掉的那一边必须点名，所以 `balance_note` 归因到真正要房间的那块 dock。** 一个 tabbed group
-的地板是组内成员的最大值，而组头往往不是要房间的那块：`tabs` 模式里列头是层级面板，650 px 却是
+的地板是组内成员的最大值，而组头往往不是要房间的那块：`tabs` 模式里列头是层级面板，468 px 却是
 后面的 Advanced Render 行要的。本节之前那句话写作
 
 ```
@@ -9715,10 +9716,10 @@ hidden 0、body 614x2560，与第一段那张表逐字对得上。图上看：`f
 读它会让人去改错的面板。现在同一句是（实测输出，逐字）
 
 ```
-'viewport:1', 'hierarchy:1' holds [629, 650] px of width instead of the [806, 473] this arrangement
-asked for; 'hierarchy:1' (the rows of 'advanced_render:1') must keep 650 px of width for what it
-holds, 177 px more than the arrangement offered it; 177 px of width was taken from 'viewport:1':
-806 -> 629
+'viewport:1', 'hierarchy:2' holds [431, 468] px of width instead of the [539, 360] this arrangement
+asked for; 'hierarchy:2' (the rows of 'advanced_render:4') must keep 468 px of width for what it
+holds, 108 px more than the arrangement offered it; 108 px of width was taken from 'viewport:1':
+539 -> 431
 ```
 
 机制是 `_extent_floor_owner()` 连同数值一起返回"谁要的"，`_refusal_note` 在两者不同时把两个名字

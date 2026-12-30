@@ -893,7 +893,7 @@ label，因为 50 条出货描述里 47 条超过 `params.HINT_LIMIT` 的 80 字
 标签页再打开会按关掉时的样子重建，但它不进 `QSettings`——会话才是取值的权威，折叠只是视图。名字列排的
 是短标签（`params.LABEL_LIMIT` 22 字符封顶：`Enable Advanced Render Pipeline` 排成 `Enable Advanced Render`、
 `Ground Receives Shadow` 排成 `Ground Shadow`、`Shadow Map Resolution` 排成 `Resolution`）；滑杆是方块状的
-主题色控件——8×14 的 `accent` 把手立在 2px 的槽线上，四角半径为零，滚轮经过它时不动它。折叠只是不显示，
+主题色控件——8×14 的 `accent` 把手立在 2px 的槽线上，四角半径为零；滚轮经过它时不动它，因为出货的滑杆是 `advanced_render._ARPSlider`，覆写 `wheelEvent` 对事件调 `ignore()`（10.53），把这一格交还给外层滚动区。折叠只是不显示，
 不是不生效——收起的节里的行照样跟随会话的回读。
 
 四处报告回答四个不同的问题：
