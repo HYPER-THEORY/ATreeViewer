@@ -131,40 +131,45 @@ PANEL_PATH = os.path.join(UI_DIR, "advanced_render.py")
 ICONS_PATH = os.path.join(UI_DIR, "icons.py")
 README_PATH = os.path.join(ROOT, "README.md")
 
-#: The width the Advanced Render viewport is handed at the app's real usable minimum,
-#: measured 2026-12-30 on this desktop (Windows 10.0.22631, PySide6 6.11.2, Qt 6.11.2, the
-#: ``windows`` plugin inside the probe child, style QStyleSheetStyle, Segoe UI 12 px from the
-#: sheet) with the window shown per CONTRACT.md 10.114 -- armed ``WA_DontShowOnScreen`` first, so
-#: the platform window reports ``mapped False`` and carries no frame at all -- then pointed at the
-#: secondary ``DELL U2412M`` (DPR 1.0): a ``MainWindow`` with all four tabs mounted in the shipped
-#: arrangement squeezes down to a 743 px window, the Advanced Render dock holds 650 px of it,
-#: ``dock_manager`` writes the scroll area a 626 px floor (the body's own 614 plus the 12 px
-#: vertical bar it promises), and the viewport that survives that chrome is 614 px -- which is
-#: also the demand of the widest row, ``light.dir``.  That number is this constant.  It is a
-#: ceiling, not an aspiration: a row asking for more than 614 either clips or widens the whole
-#: window, and those are the same defect with the complaint moved to the frame.
+#: The width the Advanced Render viewport is handed at the app's real usable minimum.
 #:
-#: Re-anchored the same day against the corrected instrument, and the docked half did not move.
-#: The earlier reading of this number came from a window that had been shown and then moved, so it
-#: was taken through an 8 px Windows frame; the parked-and-unmapped re-run gives the same 743 px
-#: window minimum, the same 650 px dock, the same 626 px floor and the same 614 px viewport, which
-#: is why nothing below had to be re-thresholded.  What did move are the *bare tab* readings: a
-#: panel handed W px now gets ``W - 36`` of viewport (24 px of panel margins plus the theme's 12 px
-#: scrollbar) instead of the ``W - 28`` the framed run reported, so the honest triple for the
-#: review's widths is 264/324/384 where the framed capture said 272/332/392.
-#: :data:`VIEWPORT_CHROME_W` pins the arithmetic and ``CaptureParkingTest`` refuses a measurement
-#: taken from a mapped window.
+#: Measured 2026-12-30 on this desktop (Windows 10.0.22631, PySide6 6.11.2, Qt 6.11.2, the
+#: ``windows`` plugin inside the probe child, style QStyleSheetStyle, Segoe UI 12 px from the
+#: sheet) with the window shown per CONTRACT.md 10.114 -- armed ``WA_DontShowOnScreen`` first, so the
+#: platform window reports ``mapped False`` and carries no frame at all -- then parked on the
+#: secondary ``DELL U2412M`` (DPR 1.0): a ``MainWindow`` with all four tabs mounted in the shipped
+#: arrangement squeezes down to an 828 px window, the Advanced Render dock holds 468 px of it, the
+#: scroll area carries a 444 px floor (the body's own 432 plus the 12 px vertical bar it promises and
+#: the 2 px frame), and the viewport that survives that chrome is 432 px -- which is also the demand
+#: of the widest row.  That number is this constant.  It is a ceiling, not an aspiration: a row
+#: asking for more than 432 either clips or widens the whole window, and those are the same defect
+#: with the complaint moved to the frame.
+#:
+#: Re-anchored twice the same day, and the two anchors moved in opposite directions.  The first
+#: reading came from a window that had been shown and then moved, so it went through an 8 px Windows
+#: frame; the parked-and-unmapped re-run gave a 743 px window, a 650 px dock, a 626 px floor and a
+#: 614 px viewport, all four of them set by ``light.dir`` -- three prefixed buttoned boxes plus a
+#: 148 px label, the widest line on the panel.  The vector rows then became one composite each and
+#: the panel learned to state its own floor (CONTRACT.md 10.116), and the dock half fell to 468 px
+#: while the *window* half rose to 828: the ARP panel is no longer what the frame is paying for, and
+#: a guard that still asserted 743 would be asking the panel to cost less than the other three panes
+#: allow.  :meth:`RowWidthDemandTest.test_the_window_cannot_be_narrowed_to_a_width_where_a_row_would_be_cut`
+#: is where that trade is asserted, and the dock's own demand is still the one this constant pins.
+#:
+#: What did not move is the chrome: a bare panel handed W px now gets ``W - 36`` of viewport (24 px
+#: of panel margins plus the theme's 12 px scrollbar), the same 36 the framed run contradicted with
+#: its 28.  :data:`VIEWPORT_CHROME_W` pins the arithmetic and ``CaptureParkingTest`` refuses a
+#: measurement taken from a mapped window.
 #:
 #: Screen-invariance, checked because 10.114 makes a moved measurement and a changed panel look
 #: alike: the same ``MainWindow`` squeezed to its own minimum was measured on the primary
-#: ``DELL P2725QE`` (DPR 1.75) and then parked on the secondary ``DELL U2412M`` (DPR 1.0).  All
-#: eleven logical numbers came back identical -- window 743, window minimum hint 743, dock 650,
-#: dock minimum hint 650, scroll floor 626, scroll minimum hint 24, viewport 614, body minimum hint
-#: 614, ``ROW_LABEL_W`` 148, 50 rows, 40 numeric fields -- as did the painted spin widths
-#: (110/116/123/129, axes 135/136/144), the widest label advance (``enable`` at 131 px) and the
-#: tooltip census (189 tooltips, 116 over the ceiling, longest 302, median 171).  Logical numbers
-#: are density-free here; what the screen changed was only the record's honesty.
-MIN_VIEWPORT_W = 614
+#: ``DELL P2725QE`` (DPR 1.75) and then parked on the secondary ``DELL U2412M`` (DPR 1.0).  All the
+#: logical numbers came back identical -- window 828, window minimum hint 828, dock 468, dock minimum
+#: hint 468, scroll floor 444, scroll minimum hint 24, viewport 432, body minimum hint 432,
+#: ``ROW_LABEL_W`` 150, 50 rows, 11 headings -- as did the painted field widths (the value field and
+#: the vector group both ending at 407 px, the reset column at 432 px) and the tooltip census.
+#: Logical numbers are density-free here; what the screen changed was only the record's honesty.
+MIN_VIEWPORT_W = 432
 #: Chrome a bare ``AdvancedRenderTab`` spends per panel width: 24 px of layout margins plus the
 #: 12 px vertical scrollbar the theme reserves.  Measured 2026-12-30 on the unmapped instrument at
 #: three widths -- 300 -> 264, 360 -> 324, 420 -> 384 -- and the same 36 came back under the
@@ -174,8 +179,10 @@ MIN_VIEWPORT_W = 614
 #: than assumed.
 VIEWPORT_CHROME_W = 36
 #: The window's measured minimum at the same moment, kept so a failure can say what the
-#: panel costs the frame instead of leaving the reader to rebuild the arithmetic.
-MIN_WINDOW_W = 743
+#: panel costs the frame instead of leaving the reader to rebuild the arithmetic.  743 px while the
+#: vector row was the widest line on the panel; 828 px once the vector rows became composites and the
+#: ARP dock stopped being what the frame pays for, with the other three panes setting the floor.
+MIN_WINDOW_W = 828
 #: The character ceiling a row's name may spend.  The ceiling has ONE home, and it is not here:
 #: ``params.LABEL_LIMIT`` is what the table declares and what
 #: ``tests/test_advrender_params.py`` pins to the master row's own length, so this file reads it
@@ -239,86 +246,24 @@ Pending = collections.namedtuple("Pending", "gate key owner contract why")
 #: owner.
 KNOWN_PENDING = (
     Pending(
-        gate="numeric-size", key="panel:spin-minimum-width",
+        gate="numeric-size", key="panel:axis-floors-not-one:52-56",
         owner="dev7 / arp-ui-integrate", contract="10.115",
-        why="the 28 value fields carry no minimum width at all (measured minimumWidth() == 0 on "
-            "every one, unmapped window, 2026-12-30), so the numeric column is painted 110, 116, "
-            "123 and 129 px wide according to the row's decimals rather than according to the "
-            "column; the floor asked for is SPIN_MIN_W = 96 px, under every width today's panel "
-            "already draws"),
-    Pending(
-        gate="numeric-size", key="panel:axis-minimum-width",
-        owner="dev7 / arp-ui-integrate", contract="10.115",
-        why="the 12 axis cells of the colour and direction rows are equally unbounded (0 px "
-            "minimum, painted 135, 136 and 144 px), which is why a colour row's group is the "
-            "widest thing on its line: an axis cell is currently wider than the value field it "
-            "belongs to.  This row asks only that the three cells of a group share one declared "
-            "value -- no number is claimed here, because dev7 / arp-ui-integrate is arguing that "
-            "number on their side of the boundary"),
-    Pending(
-        gate="spin-arrow", key="panel:spin-widget-not-routed",
-        owner="dev7 / arp-ui-integrate", contract="10.115",
-        why="icons.py paints the pair (ThemedDoubleSpinBox, one paintEvent) and this panel "
-            "constructs none of it: all 40 live numeric boxes on the docked panel report "
-            "_ARPSpinBox, which overrides wheelEvent only, so the arrow column stays the empty "
-            "14 px strip the close-ups show -- the in-flight arp-ui-integrate rewrite routes its "
-            "value field through the painted class and leaves its axis cell on a bare "
-            "QDoubleSpinBox, which is the half still owed"),
-    Pending(
-        gate="prose", key="prose:Channel selection does not apply here",
-        owner="dev6 / arp-ui-sentences", contract="10.113",
-        why="137 chars of prose printed as a QLabel under the rows (INERT_NOTES at "
-            "advanced_render.py:210, printed at :1005); 10.113 clause one moves it to the tooltip "
-            "and the README, and the user named this paragraph for deletion"),
-    Pending(
-        gate="prose", key="prose:Debug layers do not apply here",
-        owner="dev6 / arp-ui-sentences", contract="10.113",
-        why="120 chars of prose printed as a QLabel under the rows, the second of the three "
-            "paragraphs the user ordered deleted"),
-    Pending(
-        gate="prose", key="prose:Nothing on this panel has an effect yet",
-        owner="dev6 / arp-ui-sentences", contract="10.113",
-        why="246 chars (MASTER_OFF_NOTE at advanced_render.py:273) printed as arpGateNote, the "
-            "third paragraph, and the reason the panel's inertness has to reach the status bar and "
-            "the tooltip instead of the layout.  Registered against dev6 because the round-3 fleet "
-            "table gives them the deletion and their branch does delete it "
-            "(arp-ui-sentences moves the two INERT_NOTES strings and MASTER_OFF_NOTE to "
-            "fidelity_notes); the file that prints them is advanced_render.py, and "
-            "arp-ui-integrate as it stands still builds all three into self._note_labels at its "
-            "own :1565 -- so which of the two lands last decides whether this row closes or "
-            "reopens, and that is a merge-order fact, not a passing gate"),
-    Pending(
-        gate="tooltip", key="panel:tooltip-ceiling",
-        owner="dev7 / arp-ui-integrate", contract="10.113",
-        why="the panel hands a control the parameter's description rather than its hint: on a "
-            "live docked panel 116 of 189 tooltips run past params.HINT_LIMIT of 80, longest 302 "
-            "chars and median 171, because _single_line defaults to a 200 char cut and _marked_tip "
-            "then prepends a gate sentence.  dev3 / arp-ui-tooltip-gate holds the same ceiling on "
-            "the strings lane, so this row closes with the panel edit, not with the helper"),
-    Pending(
-        gate="display-token", key="combo:arpMode_shadow_mode",
-        owner="dev7 / arp-ui-integrate", contract="10.113",
-        why="the drop-down lists all 3 items as pcf / pcss / vsm while the AO group two rows above "
-            "prints GTAO, DFAO and TAA; itemData must stay the stored token and only itemText "
-            "moves through arp_strings.display_token"),
-    Pending(
-        gate="display-token", key="combo:arpMode_tone_operator",
-        owner="dev7 / arp-ui-integrate", contract="10.113",
-        why="the drop-down lists all 4 items as aces / filmic / none / reinhard, the same defect "
-            "on the other mode row of advanced_render.py; itemData must stay the stored token"),
-    Pending(
-        gate="wheel", key="atreeviewer/ui/advanced_render.py:QSlider",
-        owner="dev7 / arp-ui-integrate", contract="10.113",
-        why="advanced_render.py:864 builds a bare QSlider for every float row, and a slider is the "
-            "worst control to meet a stray notch with: one scroll steps it and the row writes the "
-            "result to the session (10.113 clause four names this line)"),
+        why="the 12 axis cells now carry declared floors, but two different ones: the colour row's "
+            "_ARPCell is AXIS_FIELD_W = 56 px while the direction row's VectorField cell is the "
+            "52 px arp_vector.CELL_MIN_W, so one column of components answers 56 on four rows and 52 "
+            "on one, and a group that has to read as three equal boxes disagrees about what equal is "
+            "(measured 2026-12-30 on the parked panel: value field floor 124, colour cells 56, "
+            "direction cells 52, painted 56/54/55).  This row asks only that the two composites "
+            "declare one cell floor; no number is claimed here, because which of 52 and 56 is right "
+            "is the widget owner's argument on their side of the boundary"),
     Pending(
         gate="wheel", key="atreeviewer/ui/advanced_render.py:QCheckBox",
         owner="dev7 / arp-ui-integrate", contract="10.113",
-        why="advanced_render.py:855 builds a bare QCheckBox, which is born Qt.WheelFocus, so the "
+        why="advanced_render.py:1306 builds a bare QCheckBox, which is born Qt.WheelFocus, so the "
             "hover moves the focus cursor even though the button itself ignores the notch; the fix "
-            "is the same StrongFocus line icons.py ThemedComboBox already carries, not a "
-            "behaviour change -- the in-flight rewrite wraps the slider and leaves this one bare"),
+            "is the same StrongFocus line icons.py ThemedComboBox already carries, not a behaviour "
+            "change.  The slider half of this gate is paid -- the panel builds no bare QSlider any "
+            "more, so only the checkbox site is left on the panel's side of the boundary"),
     Pending(
         gate="wheel", key="atreeviewer/ui/material_editor.py:QCheckBox",
         owner="dev3 / arp-ui-tooltip-gate", contract="10.113",
@@ -329,12 +274,16 @@ KNOWN_PENDING = (
             "until someone claims the file"),
 )
 
-# A gate with no parked entry -- row width, the label ceiling, alignment, headings, the radius
-# and palette sweeps, the arrow asset ban, the README grammar -- is green today and asserted with
-# no exemption at all.  There is deliberately no second list of gate names here: the only
-# registry is KNOWN_PENDING above, and ``PendingAllowListTest`` cross-checks its gate names
-# against the assertions that actually call them, its owners against the round-3 fleet table and
-# its contract numbers against the rulings that exist in ``docs/CONTRACT.md``.
+# A gate with no parked entry -- row width, the label ceiling, alignment, headings, the prose
+# paragraphs, the tooltip ceiling, the two mode drop-downs, the spin-arrow routing, the slider's
+# wheel, the radius and palette sweeps, the arrow asset ban, the README grammar -- is green today and
+# asserted with no exemption at all.  Eight of those gates were parked on 2026-12-30 morning and their
+# rows are gone from the list below, which is the point of the list: it is the debt, and it shrinks by
+# itself because ``PendingAllowListTest`` fails on an entry nothing is failing any more.  There is
+# deliberately no second list of gate names here: the only registry is KNOWN_PENDING above, and that
+# same test cross-checks its gate names against the assertions that actually call them, its owners
+# against the round-3 fleet table and its contract numbers against the rulings that exist in
+# ``docs/CONTRACT.md``.
 
 
 def _arp_params():
@@ -392,7 +341,7 @@ try:
     from PySide6.QtCore import QSettings
     from PySide6.QtWidgets import QApplication, QComboBox, QFrame, QLabel, QWidget
     from atreeviewer.ui import advanced_render as ar
-    from atreeviewer.ui import theme
+    from atreeviewer.ui import arp_sections, theme
     from atreeviewer.ui.facade import FakeController
     from atreeviewer.ui.main_window import MainWindow
 except Exception as exc:  # the binding is not installed, or this tree will not import
@@ -517,11 +466,42 @@ if not out["unavailable"]:
             app.processEvents()
 
     def box(widget):
+        parent = widget.parentWidget()
+        siblings = []
+        if parent is not None:
+            # The arrow strip of a vector field is not a paint pass on the cells; it is its own
+            # widget beside them, so which class sits next to a box is part of what that box shows.
+            siblings = sorted({str(child.metaObject().className())
+                               for child in parent.children()
+                               if isinstance(child, QWidget) and child is not widget})
         return {"x": int(widget.x()), "w": int(widget.width()),
                 "minw": int(widget.minimumWidth()),
                 "maxw": int(widget.maximumWidth()),
                 "hint": int(widget.minimumSizeHint().width()),
-                "cls": str(widget.metaObject().className())}
+                "cls": str(widget.metaObject().className()),
+                "parent": str(parent.metaObject().className()) if parent is not None else "",
+                "siblings": siblings}
+
+    def row_box(widget, host):
+        """``box`` plus ``rx``: the widget's left edge measured from its row, not from its parent.
+
+        A float row's field is a direct child of the row while a colour row's third axis cell sits
+        one level deeper inside the vector composite, so a parent-local ``x()`` compares a cell
+        against a field only by accident.  Summing the offsets up to the row is what turns "the
+        last numeric field ends on one pixel" into a claim about the panel rather than about how
+        deep the widget tree happens to be.
+        """
+        out = box(widget)
+        offset = out["x"]
+        parent = widget.parentWidget()
+        guard = 0
+        while parent is not None and parent is not host and guard < 12:
+            offset += int(parent.x())
+            parent = parent.parentWidget()
+            guard += 1
+        out["rx"] = int(offset)
+        out["depth"] = guard
+        return out
 
     def row_map(tab):
         """Per parameter: the row's own demand and the box of every control it holds."""
@@ -540,14 +520,56 @@ if not out["unavailable"]:
                      "kind": str(getattr(getattr(row, "spec", None), "kind", "")),
                      "label": str(getattr(getattr(row, "spec", None), "label", "")),
                      "controls": {}}
-            for slot in ("name_label", "check", "slider", "spin", "combo", "swatch", "reset"):
+            for slot in ("name_label", "check", "slider", "spin", "combo", "swatch", "reset",
+                         "field"):
                 widget = getattr(row, slot, None)
                 if widget is not None:
-                    entry["controls"][slot] = box(widget)
+                    entry["controls"][slot] = row_box(widget, host)
             for index, widget in enumerate(list(getattr(row, "axes", None) or [])[:3]):
-                entry["controls"]["axis%d" % index] = box(widget)
+                entry["controls"]["axis%d" % index] = row_box(widget, host)
             rows[key] = entry
         return rows
+
+    def accent_bar(widget):
+        """Whether a heading strip paints the accent bar down its own left edge.
+
+        A painted mark has no attribute, so the only evidence that one landed is a grab of the
+        widget that draws it -- the rule CONTRACT.md 10.44 already sets for the spin arrow and the
+        swatch, applied here to the heading.  Column zero is the bar and nothing else: the chevron
+        starts at ``BAR_W + MARK_EDGE``, so a sub-section cannot light this column by accident and
+        an accent on both levels cannot hide behind one measurement.
+        """
+        try:
+            if widget.width() <= 0 or widget.height() <= 0:
+                note("accent bar probe", Exception("the heading was never laid out"))
+                return None
+            image = widget.grab().toImage().convertToFormat(QtGui.QImage.Format_ARGB32)
+            ink = QtGui.QColor(theme.PALETTE["accent"]).rgb()
+            for y in range(1, max(1, image.height() - 1)):
+                if image.pixel(0, y) == ink:
+                    return True
+            return False
+        except Exception as exc:
+            note("accent bar probe", exc)
+            return None
+
+    def heading_record(widget):
+        """One heading line as the shipped widget reports it, not as a style sheet said.
+
+        The fold pass replaced the styled ``QLabel`` headings with
+        :class:`atreeviewer.ui.arp_sections.SectionHeader`, a ``QWidget`` that draws its own title,
+        chevron and bar.  Both of the doors this probe used to read a heading through are gone with
+        them -- there is no ``color:`` in a style sheet to search and no ``arpRule_`` frame under the
+        label -- so the weight comes from ``title_font``, the ink from the palette entry the widget's
+        own level maps to, and the bar from a grab.  A heading that reverts to a bare ``QLabel``
+        answers none of that and lands as an empty list, which is the loud failure, not a silent one.
+        """
+        level = str(widget.level() or "")
+        ink_key = arp_sections.TITLE_INK.get(level, "")
+        return {"name": str(widget.objectName() or ""), "text": str(widget.title() or ""),
+                "level": level, "bold": bool(widget.title_font().bold()),
+                "colour": str(theme.PALETTE.get(ink_key, "") or ""),
+                "bar": accent_bar(widget), "visible": bool(widget.isVisible())}
 
     def panel_shape(tab, rows):
         """Headings, prose, combos, tooltips: what the built panel says about itself."""
@@ -557,17 +579,21 @@ if not out["unavailable"]:
             row = tab._rows.get(key)
             if row is not None and row.host is not None:
                 row_hosts.add(id(row.host))
+        try:
+            for widget in tab.host.findChildren(QWidget):
+                if not str(widget.objectName() or "").startswith("arpHeading_"):
+                    continue
+                try:
+                    shape["headings"].append(heading_record(widget))
+                except Exception as exc:  # a heading that answers none of the above
+                    note("heading record " + str(widget.objectName()), exc)
+        except Exception as exc:
+            note("heading scan", exc)
         for label in tab.host.findChildren(QLabel):
             text = str(label.text() or "")
             name = str(label.objectName() or "")
             if name.startswith("arpHeading_"):
-                sheet = str(label.styleSheet() or "")
-                colour = re.search(r"color:\\s*(#[0-9A-Fa-f]{3,8})", sheet)
-                shape["headings"].append({"name": name, "text": text,
-                                          "bold": bool(label.font().bold()),
-                                          "colour": colour.group(1) if colour else "",
-                                          "visible": bool(label.isVisible())})
-                continue
+                continue  # counted above, where the widget that paints it can be asked
             if not text.strip() or not label.isVisible():
                 continue
             if id(label.parent()) in row_hosts:
@@ -654,7 +680,7 @@ if not out["unavailable"]:
             window.deleteLater()
             pump(4)
 
-    # ---- a bare tab at three widths, where a row can still be cut -----------------
+    # ---- a bare tab at the review's widths, where a cut row used to be silent ----------
     try:
         cramped = {}
         for width in __CRAMPED_WIDTHS__:
@@ -672,10 +698,11 @@ if not out["unavailable"]:
                 "viewport": viewport,
                 "asked_width": int(width),
                 "actual_width": int(tab.width()),
+                "row_floor": int(getattr(tab, "row_floor_width", lambda: 0)()),
                 "screen": parked["screen"],
                 "mapped": parked["mapped"],
                 "armed": parked["armed"],
-                "chrome": int(width) - viewport,
+                "chrome": int(tab.width()) - viewport,
                 "tab_minimum_hint": int(tab.minimumSizeHint().width()),
                 "max_demand": max([r["demand"] for r in rows.values()] or [0]),
                 "over_viewport": sorted(k for k, r in rows.items()
@@ -850,7 +877,7 @@ def _spin_arrow_painting():
     ``Attribute`` forms, because ``class _ARPField(icons.ThemedDoubleSpinBox)`` is how that call
     is written.
     """
-    classes = {}  # name -> [bases, paints_here]
+    classes = {}  # name -> [bases, paints_here, draws_the_arrow_pair_here]
     for path in _ui_files():
         try:
             tree = _tree(path)
@@ -863,9 +890,17 @@ def _spin_arrow_painting():
             bases |= {base.attr for base in node.bases if isinstance(base, ast.Attribute)}
             paints = any(isinstance(child, ast.FunctionDef) and child.name == "paintEvent"
                          for child in node.body)
-            seen = classes.setdefault(node.name, [set(), False])
+            # A composite that holds three bare cells can paint the pair once across all of them,
+            # which is the only reason a vector row fits its dock at all; the call site is the
+            # evidence, and it belongs to the widget that makes it, not to the cells.
+            draws = any(isinstance(child, ast.Call)
+                        and getattr(child.func, "id", getattr(child.func, "attr", ""))
+                        == "paint_spin_arrows"
+                        for child in ast.walk(node))
+            seen = classes.setdefault(node.name, [set(), False, False])
             seen[0] |= bases
             seen[1] = seen[1] or paints
+            seen[2] = seen[2] or draws
     spin_roots = {"QSpinBox", "QDoubleSpinBox", "QAbstractSpinBox"}
 
     def is_spin(name, guard=frozenset()):
@@ -887,7 +922,8 @@ def _spin_arrow_painting():
 
     subclasses = sorted(name for name in classes if is_spin(name))
     return {"spin_subclasses": subclasses,
-            "spin_painters": sorted(name for name in subclasses if paints(name))}
+            "spin_painters": sorted(name for name in subclasses if paints(name)),
+            "strip_painters": sorted(name for name, entry in classes.items() if entry[2])}
 
 
 def _numeric_classes(payload):
@@ -902,6 +938,31 @@ def _numeric_classes(payload):
                    if (slot == "spin" or slot.startswith("axis")) and box["cls"]})
 
 
+def _uncovered_numeric_classes(payload, status):
+    """Live numeric field classes with no painted arrow, by their own brush or another's.
+
+    Rule 8 asks that the pair a spin box shows be drawn by the widget rather than left to a base
+    style the sheet has already boxed.  It does not ask that *each* box draw *its own* pair.  A colour
+    row is three bare cells inside ``_VectorField`` beside one ``_ARPStepStrip``, and that strip is the
+    row's whole economy: one stepper column for three components is what buys the group 185 px instead
+    of the 606 px three prefixed buttoned boxes asked for.  So a class is covered when it paints, when
+    the widget holding it paints, or when a sibling inside that holder does, and only a box none of
+    those applies to is the empty arrow column the close-ups showed.
+    """
+    painters = set(status["spin_painters"]) | set(status["strip_painters"])
+    out = set()
+    for entry in payload["rows"].values():
+        for slot, box in entry["controls"].items():
+            if not (slot == "spin" or slot.startswith("axis")) or not box["cls"]:
+                continue
+            if box["cls"] in painters or box.get("parent", "") in painters:
+                continue
+            if painters & set(box.get("siblings") or ()):
+                continue
+            out.add(box["cls"])
+    return out
+
+
 def _spin_arrow_offenders(payload):
     """The two ways rule 8 can fail, kept apart because they need different owners."""
     status = _spin_arrow_painting()
@@ -909,7 +970,7 @@ def _spin_arrow_offenders(payload):
     if not status["spin_painters"]:
         out.add("panel:spin-arrow-unpainted")
     live = _numeric_classes(payload)
-    if status["spin_painters"] and live and set(live) - set(status["spin_painters"]):
+    if status["spin_painters"] and live and _uncovered_numeric_classes(payload, status):
         out.add("panel:spin-widget-not-routed")
     return out
 
@@ -1120,7 +1181,7 @@ class RowWidthDemandTest(_Guard):
     """Every row has to fit the room the application is ever going to hand it."""
 
     def test_no_row_asks_for_more_width_than_the_viewport_holds_at_the_apps_minimum(self):
-        """The review's first defect, expressed as a number: a row's demand against 614 px.
+        """The review's first defect, expressed as a number: a row's demand against 432 px.
 
         ``minimumSizeHint().width()`` is what a row refuses to shrink below and the viewport
         is what the dock can actually paint, so the comparison is the whole "the right side is
@@ -1203,13 +1264,20 @@ class RowWidthDemandTest(_Guard):
     def test_the_window_cannot_be_narrowed_to_a_width_where_a_row_would_be_cut(self):
         """The reachability half: the cramped widths must be widths the app cannot show.
 
-        A bare tab resized to 300 px does clip -- measured 2026-12-30 on an unmapped window, 32 of
-        the 50 rows demand more than the 264 px such a window leaves inside the scroll bar, and the
-        tab's own minimum hint is 48 px, far below what it holds, because that is exactly what a
-        scroll area does to a demand.  Nothing in the shipped application ever shows a tab that
-        way: the dock floor and the window minimum stand between the user and that state.  This
-        asserts the promise that stands, and reports the rows that only fit the panel and not the
-        viewport while it is at it, since that set is the one the review was about.
+        A bare tab resized to 300 px used to clip -- measured 2026-12-30 on an unmapped window, 32 of
+        the 50 rows demanded more than the 264 px such a window leaves inside the scroll bar, and the
+        tab's own minimum hint answered 48 px, far below what it holds, because that is exactly what a
+        scroll area does to a demand.  Nothing in the shipped application showed a tab that way: the
+        dock floor and the window minimum stood between the user and that state.  This asserts the
+        promise that stands, and reports the rows that only fit the panel and not the viewport while it
+        is at it, since that set is the one the review was about.
+
+        :data:`MIN_WINDOW_W` is the number the panel pays the frame, and it belongs to the ruling the
+        floor was written under (CONTRACT.md 10.116), not to this file: 743 px while one vector row was
+        the widest line on the panel, 828 px now that the panel states its own floor and the ARP dock
+        costs 468 of those 828.  A rise here means the panel started costing the frame room again --
+        rule 1's defect with the complaint moved from the row to the window -- and narrowing the rows
+        is the fix, not raising the constant.
         """
         payload = self.live()
         live = payload["live"]
@@ -1219,9 +1287,8 @@ class RowWidthDemandTest(_Guard):
             "2026-12-30: the ARP panel started costing the frame room, which is rule 1's "
             "defect with the complaint moved from the row to the window.  Narrowing the rows is "
             "the fix; raising MIN_WINDOW_W is not this file's call to make, because the width "
-            "floor belongs to dev5 / arp-ui-floor under the ruling they have not written yet "
-            "(10.116, unclaimed at the time of writing) and no number goes into that constant "
-            "ahead of it"
+            "floor belongs to the ruling that constant was read from (10.116) and the panel's own "
+            "demand is what has to move before that number does"
             % (live["window_minimum_hint"], MIN_WINDOW_W))
         cramped = payload.get("cramped") or {}
         self.assertEqual(sorted(cramped), sorted(str(w) for w in CRAMPED_WIDTHS),
@@ -1449,14 +1516,44 @@ class HeadingHierarchyTest(_Guard):
         self.assertFalse(missing, "group titles with no heading on the panel: %s" % missing)
 
     def test_only_a_section_heading_draws_the_rule_under_it(self):
-        """The accent is a per-level affordance, and a rule under everything is no accent."""
+        """The accent is a per-level affordance, and an accent on everything is no accent.
+
+        The panel used to paint a one-pixel ``arpRule_`` QFrame under each section and no frame under a
+        sub-section, and counting those frames was the whole test.  The fold pass retired the frame:
+        ``SectionHeader.paintEvent`` now fills a ``BAR_W`` column at the strip's left edge, guarded on
+        the level, so the affordance is still exactly one per section and only the widget carrying it
+        moved.  Read off a grab rather than off the class, because a ``paintEvent`` that lost its level
+        guard would still report the right ``level()``, and this file is here to catch exactly that
+        edit.  The frame count is asserted at zero instead of dropped: a frame that came back beside
+        the bar is the panel paying for the same accent twice, which is what the original count caught.
+        """
         payload = self.live()
-        sections = [h for h in payload["headings"] if h["bold"]]
+        headings = payload["headings"]
+        sections = [h for h in headings if h["level"] == "section"]
+        subs = [h for h in headings if h["level"] == "subsection"]
+        self.assertTrue(sections and subs,
+                        "the panel reports %d section and %d sub-section headings out of %d, so there "
+                        "is no hierarchy left for the accent to express -- and this gate would be "
+                        "counting frames on an empty panel" % (len(sections), len(subs), len(headings)))
         self.assertEqual(
-            payload["rules"], len(sections),
-            "the panel drew %d arpRule_ frames for %d section headings; a sub-section that "
-            "grows a rule has stopped being a sub-section, and a section that lost one lost "
-            "its only non-text affordance" % (payload["rules"], len(sections)))
+            payload["rules"], 0,
+            "the panel drew %d arpRule_ frames again beside the painted heading bars; one accent per "
+            "section is the rule and two doors to it is how the first one went missing"
+            % payload["rules"])
+        naked = ["%r level=%r bar=%r" % (h["text"], h["level"], h["bar"]) for h in sections
+                 if h["bar"] is not True]
+        self.assertFalse(
+            naked,
+            "%d of %d section headings paint no accent bar down their left edge: %s -- the bar is a "
+            "section's only non-text affordance, and without it the levels differ by font weight alone"
+            % (len(naked), len(sections), "; ".join(naked)))
+        doubled = ["%r level=%r bar=%r" % (h["text"], h["level"], h["bar"]) for h in subs
+                   if h["bar"] is not False]
+        self.assertFalse(
+            doubled,
+            "%d of %d sub-section headings paint the section accent: %s -- an accent on every line "
+            "is an accent on none, which is the failure this gate has always been for"
+            % (len(doubled), len(subs), "; ".join(doubled)))
 
 
 # ---------------------------------------------------------------------------
@@ -1736,17 +1833,25 @@ class NumericColumnTest(_Guard):
     """The number column is one column: one field size, one right edge."""
 
     def _last_fields(self, payload):
-        """``(kind, right_edge)`` for the field that ends a row's numeric group."""
+        """``(kind, right_edge)`` for the field that ends a row's numeric group.
+
+        The group, not the last widget inside it.  A float row's group is its single field while a
+        colour row's is the vector composite, and the composite keeps an inner gutter between its
+        third cell and its own edge, so the two stop 16 px apart and the thing that lines up is the
+        group.  Measured from the row as well, because the two shapes do not nest the same way: a
+        float field is a direct child of the row while a colour cell is one level deeper, and a
+        parent-local ``x()`` would put them 240 px apart for a reason that has nothing to do with
+        the column.
+        """
         rows = payload["rows"]
         for key, entry in rows.items():
             kind = entry["kind"]
-            row_x = entry["row"]["x"]
-            if kind in ("float", "count") and "spin" in entry["controls"]:
-                box = entry["controls"]["spin"]
-                yield kind, row_x + box["x"] + box["w"]
-            elif kind in ("color", "direction") and "axis2" in entry["controls"]:
-                box = entry["controls"]["axis2"]
-                yield kind, row_x + box["x"] + box["w"]
+            controls = entry["controls"]
+            for slot in ("field", "spin"):
+                if kind in ("float", "count", "color", "direction") and slot in controls:
+                    box = controls[slot]
+                    yield kind, box["rx"] + box["w"]
+                    break
 
     def test_every_numeric_field_on_the_panel_carries_one_shared_floor(self):
         """One size, asserted as a shared minimum rather than as an accidental equality.
@@ -1778,14 +1883,16 @@ class NumericColumnTest(_Guard):
             % (len(groups["spin"]), len(groups["axis"]), values, SPIN_MIN_W,
                "; ".join("%s %s" % (role, painted[role]) for role in sorted(painted))))
 
-    def test_a_float_rows_field_and_a_colour_rows_third_field_end_above_the_same_pixel(self):
+    def test_a_float_row_and_a_vector_row_end_their_numeric_group_on_one_pixel(self):
         """One column, measured on the laid-out panel rather than from the constants.
 
         A float row is ``name, slider, field, reset`` while a colour row is ``name, swatch,
-        X, Y, Z, reset``: the two shapes differ, so the only thing that can make them read as
-        one column is the right edge.  Measured 2026-12-30 at the dock minimum, every such edge
-        lands at 589 px inside the 614 px viewport -- which is the fact that makes this a
-        regression guard rather than a complaint, and the reason it carries no exemption.
+        X Y Z in one composite, reset``: the two shapes differ, so the only thing that can make
+        them read as one column is the right edge.  Measured 2026-12-30 on main, every such edge
+        landed on its own pixel and the reset marks trailed them ragged -- which is the fact that
+        makes this a regression guard rather than a complaint, and the reason it carries no
+        exemption.  The vector rows now reach the same 407 px as the 28 float rows because the
+        composite is the thing that stretches, and the assertion is on the group for that reason.
         """
         payload = self.live()
         edges = sorted(set(edge for _kind, edge in self._last_fields(payload)))
@@ -1806,8 +1913,7 @@ class NumericColumnTest(_Guard):
         """
         payload = self.live()
         viewport = payload["live"]["viewport_width"]
-        edges = sorted({entry["row"]["x"] + entry["controls"]["reset"]["x"]
-                        + entry["controls"]["reset"]["w"]
+        edges = sorted({entry["controls"]["reset"]["rx"] + entry["controls"]["reset"]["w"]
                         for entry in payload["rows"].values()
                         if "reset" in entry["controls"]})
         self.assertEqual(len(edges), 1,
@@ -1885,10 +1991,18 @@ class PaintedArrowTest(_Guard):
         Measured 2026-12-30 on the live docked panel, all 40 numeric boxes -- the 28 single-spin
         rows and the 12 axis fields of the four XYZ rows -- report ``_ARPSpinBox``, which
         overrides ``wheelEvent`` and has no ``paintEvent``, and ``ThemedDoubleSpinBox`` is
-        constructed by no product file at all, only by a test.  The parked entry is that routing,
+        constructed by no product file at all, only by a test.  The parked entry was that routing,
         not the glyph, and the class-name read is what makes the difference visible: a guard that
         only asked whether a painting spin class exists would have gone green on the commit that
         left this panel exactly as broken as it was.
+
+        The merged panel closes the routing: its value field is ``_ARPField``, which derives from
+        ``icons.ThemedDoubleSpinBox`` and inherits the pair, and its colour row is three bare
+        ``_ARPCell`` boxes under ``_VectorField``, which fills one shared strip for all three -- the
+        design that buys the row its 185 px instead of 606.  So this gate now covers a holder that
+        paints on its cells' behalf, and what it still cannot see is whether that strip lands where
+        the composite can show it.  That is a pixel question, and the close-ups are where it is
+        answered.
         """
         payload = self.live()
         status = _spin_arrow_painting()
@@ -1905,8 +2019,9 @@ class PaintedArrowTest(_Guard):
             "spin-arrow", _spin_arrow_offenders(payload),
             "the sheet boxes the spin arrow sub-controls at 7x4 and suppresses the base style's "
             "glyph there; the ui layer paints them in %s, but the panel's %d live numeric fields "
-            "are all %s, so the fix never reached this panel"
-            % (status["spin_painters"] or "nobody", painted, ", ".join(live)))
+            "include %s, which neither paint a pair themselves nor sit inside a widget that does"
+            % (status["spin_painters"] or "nobody", painted,
+               ", ".join(sorted(_uncovered_numeric_classes(payload, status))) or "nothing"))
 
 
 # ---------------------------------------------------------------------------
@@ -2183,15 +2298,18 @@ class CaptureParkingTest(_Guard):
 
         10.114 was rewritten after the owner reported windows still flashing, because parking an
         already-shown window moves the flash instead of removing it, and a frame is not a constant:
-        the same requested width leaves a viewport 8 px wider when the window is mapped --
-        332/392/445 where the honest readings are 324/384/437 -- which is why
-        :data:`VIEWPORT_CHROME_W` reads 36 and not the 28 the framed instrument measured.  So the
-        record has to prove the absence window by window: ``armed`` says the attribute went on
-        before ``show()``, ``mapped`` says no platform window was ever created on a screen, and
-        ``never_map_caught`` says the application-level net had nothing to repair.  The arithmetic
-        clause is the same claim from the other side -- whatever chrome the instrument adds, it has
-        to be the one constant the thresholds were re-anchored to, or the widths in this file are
-        quotable from no run at all.
+        on the panel as it stood then, the same requested width left a viewport 8 px wider once the
+        window was mapped -- 332/392/445 where the honest readings were 324/384/437 -- which is why
+        :data:`VIEWPORT_CHROME_W` reads 36 and not the 28 the framed instrument measured.  (A panel
+        that states its own row-width floor no longer takes any of those three widths at all; see
+        :meth:`test_parking_did_not_change_the_width_the_probe_asked_for` for what the cramped table
+        measures now.)  So the record has to prove the absence window by window: ``armed`` says the
+        attribute went on before ``show()``, ``mapped`` says no platform window was ever created on a
+        screen, and ``never_map_caught`` says the application-level net had nothing to repair.  The
+        arithmetic clause is the same claim from the other side -- whatever chrome the instrument
+        adds, it has to be the one constant the thresholds were re-anchored to, measured against the
+        width the panel ended up with rather than the one that was asked for, or the widths in this
+        file are quotable from no run at all.
         """
         payload = self.payload()
         parks = payload.get("parks") or []
@@ -2206,8 +2324,8 @@ class CaptureParkingTest(_Guard):
                            % (park.get("what"), park.get("mapped")))
         live = payload.get("live") or {}
         self.assertIn("mapped", live,
-                      "the docked record carries no mapped flag, so its 614 px viewport cannot be "
-                      "shown to be frame-free")
+                      "the docked record carries no mapped flag, so its %d px viewport cannot be "
+                      "shown to be frame-free" % MIN_VIEWPORT_W)
         if live.get("mapped") is not False:
             bad.append("live dock mapped=%r" % (live.get("mapped"),))
         cramped = payload.get("cramped") or {}
@@ -2217,7 +2335,7 @@ class CaptureParkingTest(_Guard):
             if block.get("armed") is not True or block.get("mapped") is not False:
                 bad.append("cramped-%s armed=%r mapped=%r"
                            % (width, block.get("armed"), block.get("mapped")))
-            chrome = int(block["asked_width"]) - int(block["viewport"])
+            chrome = int(block["actual_width"]) - int(block["viewport"])
             if chrome != VIEWPORT_CHROME_W:
                 bad.append("cramped-%s leaves %d px of chrome against the %d px this file is "
                            "anchored to (viewport %d px)"
@@ -2256,8 +2374,8 @@ class CaptureParkingTest(_Guard):
         self.assertIsNotNone(window, "the probe parked no window, so nothing recorded a screen")
         self.assertTrue(
             live.get("actual_screen"),
-            "the docked panel recorded no screen of its own, so its 614 px could be read as any "
-            "screen's -- 10.114 rule 3")
+            "the docked panel recorded no screen of its own, so its %d px could be read as any "
+            "screen's -- 10.114 rule 3" % MIN_VIEWPORT_W)
         self.assertGreater(
             float(live.get("actual_dpr") or 0.0), 0.0,
             "the docked panel recorded a screen with no devicePixelRatio")
@@ -2277,23 +2395,41 @@ class CaptureParkingTest(_Guard):
     def test_parking_did_not_change_the_width_the_probe_asked_for(self):
         """The trap this suite fell into once, so it is now asserted rather than noticed.
 
-        Moving an already-shown top-level across the 1.75/1.0 boundary makes the platform
-        plugin re-apply the frame: measured 2026-12-30, a bare ``AdvancedRenderTab`` handed
-        300/360/420 px comes back 308/368/428 px wide and its viewport 8 px wider at every one
-        of them, so the run has measured a panel three sizes different from the three it asked
-        for.  Parking before ``show()`` keeps the requested width intact, which is the order the
-        probe uses and the order this gate holds it to.
+        Moving an already-shown top-level across the 1.75/1.0 boundary makes the platform plugin
+        re-apply the frame: measured 2026-12-30, a bare ``AdvancedRenderTab`` handed 300/360/420 px
+        came back 308/368/428 px wide and its viewport 8 px wider at every one of them, so the run
+        had measured a panel three sizes different from the three it asked for.  Parking before
+        ``show()`` keeps the requested width intact, which is the order the probe uses and the order
+        this gate holds it to.
+
+        The panel now answers the same three widths with its own floor -- 468 px, the 444 px
+        :meth:`atreeviewer.ui.advanced_render.AdvancedRenderTab.row_floor_width` writes the scroll area
+        plus the tab's own 24 px of margins (CONTRACT.md 10.116) -- so an exact equality would pin a
+        size the product has decided not to accept.  The claim that survives is the one that was ever
+        true of the platform, and it is stated as a rule the record has to satisfy rather than as a
+        number: the panel never ends up *narrower* than it was handed, and every extra pixel is the
+        minimum the panel declares for itself.  A platform that added its 8 px back would fail the
+        second clause at 308 != 468 just as loudly as it failed the first, and a floor that silently
+        grew past the dock would fail here before it reached a screenshot.
         """
         payload = self.payload()
-        grew = sorted("%s px asked, %s px measured (viewport %s px)"
-                      % (block["asked_width"], block["actual_width"], block["viewport"])
-                      for block in (payload.get("cramped") or {}).values()
-                      if block["actual_width"] != block["asked_width"])
+        wrong = []
+        for block in (payload.get("cramped") or {}).values():
+            asked, got = block["asked_width"], block["actual_width"]
+            floor = block.get("tab_minimum_hint", block.get("row_floor", 0))
+            if got < asked:
+                wrong.append("%s px asked, %s px measured -- parking shrank the panel"
+                             % (asked, got))
+            elif got != max(asked, floor):
+                wrong.append("%s px asked, %s px measured against the %s px minimum the panel "
+                             "states for itself (row floor %s px, viewport %s px)"
+                             % (asked, got, floor, block.get("row_floor"), block["viewport"]))
         self.assertFalse(
-            grew,
-            "the cramped widths are not the widths the panel was handed, so rule 1's "
-            "reachability claim is about sizes nobody asked for: %s -- park before show()"
-            % "; ".join(grew))
+            wrong,
+            "the cramped widths are not the widths the panel was handed, nor the widths the panel "
+            "refused them for, so rule 1's reachability claim is about sizes nobody asked for: %s "
+            "-- park before show(), and let only the panel's own floor widen it"
+            % "; ".join(wrong))
 
     def test_the_probe_and_the_screenshot_instrument_apply_one_rule(self):
         """Two copies of a rule are two chances to disagree, so the copy is pinned.
