@@ -219,6 +219,69 @@ QPushButton[role="primary"] {
 QPushButton[role="primary"]:pressed { background: {accent_dim}; }
 QToolButton::menu-indicator { image: none; width: 0px; }
 """,
+    # ---- sliders ----------------------------------------------------------
+    # A bare QSlider is otherwise Fusion's: a round knob filled with the platform blue on a
+    # blue filled groove -- an accent that is not this theme's, and corners the universal rule
+    # exists to forbid, which the sheet can only keep by actually naming the sub-controls.
+    # The groove is a 2px line of ``border_soft``; the passed page is ``accent``, the free page
+    # stays ``border_soft``.  A horizontal handle takes its cross-axis size from the negative
+    # vertical margins, not from ``height``: -6 above and below the 2px groove is the authored
+    # 14, centred on it, so the 8x14 ``accent`` knob with its ``border`` frame reads square.
+    # The vertical pair mirrors it (wide cell, 2px groove, and the pages flipped because the
+    # style maps sub-page to the handle's top for a vertical slider) -- both verified on an
+    # offscreen grab, cache/arp_theme_shot.  What the sheet cannot do is route events: the
+    # wheel is handed back to the scroll area by the widget's own wheelEvent, in
+    # advanced_render.py, exactly as icons.ThemedComboBox and _ARPSpinBox already do (10.53).
+    # The pages below are authored for the default non-inverted slider: horizontal sub-page is
+    # the left of the handle, and for a vertical handle the style maps sub-page to the strip
+    # above it, so the accent lands on add-page there.
+    """
+QSlider { background: transparent; border: none; border-radius: 0; }
+QSlider::groove:horizontal {
+    height: 2px;
+    background: {border_soft};
+    border: none;
+    border-radius: 0;
+}
+QSlider::sub-page:horizontal { background: {accent}; border-radius: 0; }
+QSlider::add-page:horizontal { background: {border_soft}; border-radius: 0; }
+QSlider::groove:vertical {
+    width: 2px;
+    background: {border_soft};
+    border: none;
+    border-radius: 0;
+}
+QSlider::sub-page:vertical { background: {border_soft}; border-radius: 0; }
+QSlider::add-page:vertical { background: {accent}; border-radius: 0; }
+QSlider::handle:horizontal {
+    width: 8px;
+    height: 14px;
+    margin: -6px 0px;
+    background: {accent};
+    border: 1px solid {border};
+    border-radius: 0;
+}
+QSlider::handle:vertical {
+    width: 14px;
+    height: 8px;
+    margin: 0px -6px;
+    background: {accent};
+    border: 1px solid {border};
+    border-radius: 0;
+}
+QSlider::handle:horizontal:hover, QSlider::handle:vertical:hover {
+    background: {hover};
+    border: 1px solid {border};
+}
+QSlider::handle:horizontal:pressed, QSlider::handle:vertical:pressed {
+    background: {accent_dim};
+    border: 1px solid {border};
+}
+QSlider::handle:horizontal:disabled, QSlider::handle:vertical:disabled {
+    background: {disable};
+    border: 1px solid {border_soft};
+}
+""",
     # ---- inputs -----------------------------------------------------------
     # No ``QComboBox::down-arrow`` rule here, deliberately, and the shape is drawn by
     # atreeviewer/ui/icons.py:ThemedComboBox instead.  Two measurements (CONTRACT.md
@@ -229,6 +292,17 @@ QToolButton::menu-indicator { image: none; width: 0px; }
     # strip empty.  Only the widget can win that argument, so every combo box in the app is
     # built through icons.make_combo / icons.ThemedComboBox; tests/test_ui_docks.py asserts
     # that no plain QComboBox survives in the live tree.
+    # The spin buttons carry the same trap one step further.  The old shared rule boxed both
+    # sub-controls with ``border: 1px solid`` and no position, and QStyleSheetStyle sized each
+    # to the full button column, so the pair drew as one empty box: the box glyph itself comes
+    # from the base style, which the sheet suppresses for any sub-control it names.  They are
+    # now placed explicitly (top right / bottom right of the padding box, 14 wide with an
+    # 11px floor and the base style's even split as height, so the pair always fills and
+    # touches inside the control's 34px column -- a fixed 11 left them floating apart on a
+    # grab), divided by the up button's 1px ``border_soft``
+    # bottom edge, and the arrow rules size a stable 7x4 box WITHOUT an ``image:`` -- a file
+    # name would be an asset directory, which 10.32 forbids -- because the glyphs are painted
+    # by the widget in atreeviewer/ui/icons.py, exactly as ThemedComboBox paints its arrow.
     """
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QAbstractSpinBox {
     background: {bg};
@@ -265,11 +339,39 @@ QComboBox QAbstractItemView {
     outline: 0px;
     border-radius: 0;
 }
-QSpinBox::up-button, QDoubleSpinBox::up-button,
-QSpinBox::down-button, QDoubleSpinBox::down-button {
+QSpinBox::up-button, QDoubleSpinBox::up-button {
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
     width: 14px;
+    min-height: 11px;
     background: {bg_alt};
-    border: 1px solid {border};
+    border: none;
+    border-left: 1px solid {border};
+    border-bottom: 1px solid {border_soft};
+    border-radius: 0;
+}
+QSpinBox::down-button, QDoubleSpinBox::down-button {
+    subcontrol-origin: padding;
+    subcontrol-position: bottom right;
+    width: 14px;
+    min-height: 11px;
+    background: {bg_alt};
+    border: none;
+    border-left: 1px solid {border};
+    border-radius: 0;
+}
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {
+    background: {hover};
+}
+QSpinBox::up-button:pressed, QDoubleSpinBox::up-button:pressed,
+QSpinBox::down-button:pressed, QDoubleSpinBox::down-button:pressed {
+    background: {accent};
+}
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow,
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
+    width: 7px;
+    height: 4px;
     border-radius: 0;
 }
 """,
