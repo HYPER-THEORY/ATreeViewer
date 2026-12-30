@@ -177,7 +177,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QSlider, QToolButton, QVBoxLayout, QWidget,
 )
 
-from . import icons, theme
+from . import arp_strings, icons, theme
 from .dock_manager import ascii_slug
 
 #: The tab kind registered by :data:`atreeviewer.ui.main_window.TAB_KINDS`.
@@ -472,10 +472,18 @@ def _marked_tip(reason: str, base: str) -> str:
     The separator belongs there only when there is something to separate.  A float row ships its
     sentence on the slider and its spin box carries none, so an inert spin box has to read as the
     reason alone rather than as a reason with a dangling "--" after it.
+
+    The join is :func:`atreeviewer.ui.arp_strings.compose_tip` and not a ``+``, and that is the
+    whole of defect 5's remaining half.  Each half already fits the 80 ceiling on its own -- a gate
+    sentence runs 36 to 71 characters and a row sentence 45 to 71 -- so neither lane was wrong and
+    the ceiling was broken anyway, by concatenating two things that each fit: a built panel handed
+    its widgets 94 tooltips over 80, the longest 126, and 137 across the reachable switch states.
+    ``compose_tip`` keeps the reason and drops the row sentence whole when the pair cannot fit, so
+    the tooltip stays one complete sentence the table wrote instead of becoming a sentence with a
+    fragment welded on the end.  A row that is not gated still gets its sentence, which is where a
+    description of a working control belongs.
     """
-    if not reason:
-        return base
-    return reason + " -- " + base if base else reason
+    return arp_strings.compose_tip(reason, base)
 
 
 def _decimals(step: float, fallback: int = 3) -> int:
