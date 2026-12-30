@@ -222,6 +222,16 @@ _SLUG_RE = re.compile(r"[^A-Za-z0-9_]+")
 #: nothing.  See :meth:`DockManager._floor_base`.
 _FLOOR_BASE = "atvFloorBase"
 
+#: Dynamic property a panel sets on one of its own scroll areas to say *this minimum is a figure I
+#: derived from my rows, and I re-derive it whenever they change*.  It carries the figure, so a
+#: reader can tell a derived floor from an author's pin without guessing: :data:`_FLOOR_BASE` keeps
+#: the pin and a claim is re-derived.  The distinction is what makes a collapsible panel honest -- a
+#: frozen derived figure is a lie from the moment the body changes shape (a section folded, a note
+#: line shown, a row rebuilt), and only the panel that stated it can keep it current.  Written by
+#: :meth:`atreeviewer.ui.advanced_render.AdvancedRenderTab._apply_row_floor`, read back by
+#: :meth:`DockManager._apply_content_floor`, which lands its own live reading beside it.
+FLOOR_CLAIM = "atvFloorClaim"
+
 
 def _panel_kind(tab_id: Any) -> str:
     """The kind prefix of a panel id -- ``viewport`` for ``viewport:1``."""
@@ -357,6 +367,22 @@ class DockManager(QObject):
         #: settles somewhere else is the silent fallback ruling 10.71 forbids, so the refusal is
         #: kept where a caller can read it (:meth:`balance_note`).
         self._balance_notes: Dict[str, str] = {}
+        #: group key -> the (room, floors) that produced the note on record.  A settle replay runs a
+        #: beat after the pass that took a caller's split back, and by then the split on screen *is*
+        #: the arrangement's own, so that pass has nothing new to report.  The refusal it would
+        #: repeat is no less true for being re-checked, so an unchanged anchor keeps the note instead
+        #: of retiring it; a changed room or a changed floor means the numbers in the line are stale,
+        #: and then it goes (ruling 10.116).
+        self._note_anchors: Dict[str, tuple] = {}
+        #: tab_id -> (px, axis) a caller last asked that dock to be.  An ask under the dock's own
+        #: minimum is clamped away inside ``QMainWindowLayout`` -- nothing moves, no ``Resize`` event
+        #: is sent, and the settle timer never learns the ask happened -- so the refusal has to be
+        #: written down at the window's own entry point (:meth:`_watch_caller_asks`) and read back
+        #: against the geometry that came to be (ruling 10.116).
+        self._caller_asks: Dict[str, tuple] = {}
+        #: Whether the ``resizeDocks`` passing through that wrapper is this manager's own ask.  The
+        #: arrangement re-asking itself is not a caller to disclose a refusal to.
+        self._own_ask = False
         #: The last line handed to :attr:`balance_note_changed`.  The signal carries an edge rather
         #: than a value, so this is what keeps a re-asked refusal from being announced twice.
         self._balance_note_sent = ""
@@ -382,6 +408,7 @@ class DockManager(QObject):
         # No central widget means the dock areas own the full client rect.
         main_window.setCentralWidget(None)
         main_window.installEventFilter(self)
+        self._watch_caller_asks()
 
     # ---- introspection ----------------------------------------------------
     @property
@@ -528,6 +555,9 @@ class DockManager(QObject):
             pass
         self._balance_notes = {key: note for key, note in self._balance_notes.items()
                               if tab_id not in str(key).split("|", 1)[0].split(",")}
+        self._note_anchors = {key: shape for key, shape in self._note_anchors.items()
+                             if key in self._balance_notes}
+        self._caller_asks.pop(str(tab_id), None)
         # Released *before* the unmount, while the content widget is still alive.
         # CONTRACT.md section 9.2: a rendercanvas whose Qt widget is deleted while a
         # renderer still holds its texture aborts the process (exit 139), and that
@@ -709,6 +739,8 @@ class DockManager(QObject):
         # And so are the refusals: a note about a split this rebuild is replacing is a report about
         # an arrangement that is no longer on screen.
         self._balance_notes = {}
+        self._note_anchors = {}
+        self._caller_asks = {}
         self._publish_balance_note()
         if panels:
             # Detach first: tabify/split state is sticky, and re-adding in the
@@ -896,9 +928,10 @@ class DockManager(QObject):
         (:meth:`atreeviewer.ui.advanced_render.AdvancedRenderTab.row_floor_width`), which is what
         makes the panel honest to a container that is not this class -- a dialog, a splitter, the
         capture harness.  This write is the belt for the panels that do not, and for the chrome a
-        panel cannot know about from the inside: where a panel has already written its own floor, the
-        recorded :meth:`_floor_base` *is* that figure, ``max`` keeps it, and this pass changes nothing.
-        Nothing here is hardcoded, and nothing here is larger than the panel itself says it needs.
+        panel cannot know about from the inside: where a panel derives its own floor and says so with
+        a :data:`FLOOR_CLAIM`, this pass reads the same rows from the other side, lands the fresher
+        reading, and stamps the claim with what landed.  Nothing here is hardcoded, and nothing here
+        is larger than the panel itself says it needs.
 
         Set on the scroll area rather than on the dock: the area's frame, the room its vertical bar
         takes, and the tab's own margins then add up inside Qt's layout instead of being guessed
@@ -915,10 +948,15 @@ class DockManager(QObject):
         because this write lands on ``minimumWidth``, which is a number a panel author is entitled
         to set deliberately: an area pinned to 300 px to keep a heading on one line would have that
         intention overwritten by the first pass, and would keep the *floor's* figure after the floor
-        stopped applying.  Two things follow.  The write takes the larger of the row demand and
-        :meth:`_floor_base`, so an author's wider pin is never shaved here, and the withdrawal
-        restores that recorded figure rather than zero, so the author's number survives the whole
-        episode instead of only the part the manager did not touch.
+        stopped applying.  Two things follow for an area nobody claims.  The write takes the larger
+        of the row demand and :meth:`_floor_base`, so an author's wider pin is never shaved here, and
+        the withdrawal restores that recorded figure rather than zero, so the author's number survives
+        the whole episode instead of only the part the manager did not touch.  A claimed area is the
+        other case, and it is the one a collapsible panel is: the number standing there was derived
+        from rows that may no longer be on show, so freezing it is the defect rather than the
+        courtesy, and this pass writes its own live reading and stamps the claim with it.  The
+        withdrawal still restores the panel's own figure rather than zero, because a panel that
+        derives a floor is entitled to the room it derived even where this manager stops insisting.
 
         The floor is a real one, so it costs room somewhere, and that is the point: measured on this
         tree with all four panels mounted, the shipped ``tabs`` arrangement takes the frame from 806
@@ -938,7 +976,8 @@ class DockManager(QObject):
             return 0
         for scroll in scrolls:
             try:
-                base = self._floor_base(scroll)
+                claim = self._floor_claim(scroll)
+                base = self._floor_base(scroll) if claim is None else claim
                 inner = scroll.widget()
                 if inner is None or not scroll.widgetResizable():
                     self._release_floor(scroll, base)
@@ -957,12 +996,55 @@ class DockManager(QObject):
                 # Writing is only half of handing it back -- the branches above are the other half,
                 # and both need an event route to run on, which is why :meth:`eventFilter` arms the
                 # settle on a panel's own resize and not only on the window's.
-                need = max(need, base)
+                if claim is None:
+                    # Nothing derives this minimum, so it is a pin somebody set on purpose and an
+                    # arrangement may only ever raise it.
+                    need = max(need, base)
                 scroll.setMinimumWidth(need)
+                if claim is not None:
+                    # The figure that was standing here came from the same rows this pass just read,
+                    # and this reading is the fresher of the two, so it stands in *both* directions:
+                    # a fold hands the room back and an unfold asks for it again.  The claim is stamped
+                    # with what landed so the panel's next derivation starts from the truth, and the
+                    # room handed back is real -- the dock's minimum follows the area's own.
+                    self._stamp_claim(scroll, need)
                 widest = max(widest, need)
             except Exception:  # pragma: no cover - deleted scroll area or odd widget
                 continue
         return widest
+
+    @staticmethod
+    def _floor_claim(widget: QWidget) -> Optional[int]:
+        """The width a panel derived for ``widget`` itself, or ``None`` when nobody claims it.
+
+        A claim is not a pin.  It says the number came out of the rows this widget holds and that the
+        panel re-derives it when they change shape, so the frozen record :meth:`_floor_base` keeps for
+        an author's literal must not be laid over it -- that freezing is how a floor written while a
+        section was open goes on holding its room after the section is folded shut.
+        """
+        try:
+            stored = widget.property(FLOOR_CLAIM)
+        except Exception:  # pragma: no cover - deleted widget
+            return None
+        if stored is None:
+            return None
+        try:
+            return int(stored)
+        except (TypeError, ValueError):  # pragma: no cover - foreign property value
+            return None
+
+    @staticmethod
+    def _stamp_claim(widget: QWidget, width: int) -> None:
+        """Record the figure a claimed minimum now holds, so a claim cannot outlive the write.
+
+        Only a widget the panel already claims is stamped: an unclaimed one keeps its author's
+        literal in :data:`_FLOOR_BASE`, and this manager never turns a pin into a claim.
+        """
+        try:
+            if int(widget.property(FLOOR_CLAIM)) != int(width):
+                widget.setProperty(FLOOR_CLAIM, int(width))
+        except Exception:  # pragma: no cover - deleted widget or foreign property value
+            return
 
     @staticmethod
     def _floor_base(widget: QWidget) -> int:
@@ -998,8 +1080,9 @@ class DockManager(QObject):
     def _release_floor(widget: QWidget, base: int) -> None:
         """Give back the room a floor of this manager's is no longer entitled to hold.
 
-        Restores the recorded author's minimum rather than zero, so withdrawing a floor cannot
-        itself be a change of the panel's own layout contract.
+        Restores the recorded author's minimum rather than zero -- or, for an area the panel claims,
+        the figure the panel derived -- so withdrawing a floor cannot itself be a change of the
+        panel's own layout contract.
         """
         try:
             if int(widget.minimumWidth()) != int(base):
@@ -1230,12 +1313,19 @@ class DockManager(QObject):
             side)
 
     def _apply_balance(self, panels: List[TabPanel], orientation: Qt.Orientation,
-                       sizes: Optional[Callable] = None) -> bool:
+                       sizes: Optional[Callable] = None,
+                       overridden: Optional[Sequence[int]] = None) -> bool:
         """Ask for the group's shares until the read back agrees with the ask.
 
         Each pass activates first, so the side it divides and the geometry it compares against are
         both the live ones.  A pass that agrees returns, which is what makes a repeated call --
         from the deferred pass or from a resize -- a no-op instead of another nudge.
+
+        ``overridden`` is the split already on screen when a *replay* was asked to put the recorded
+        arrangement back, position for position with ``panels``: what a caller's ``resizeDocks`` or a
+        hand on a splitter managed to leave there.  The replay replaces it, so it belongs to the note
+        (:meth:`_refusal_note`), and nothing passes it on a build, where there is no caller to
+        contradict.
 
         Returns whether the read back agreed.  A pass whose answer did not change at all since the
         last one is the layout saying the limit is not the number of passes but the room, so the
@@ -1249,6 +1339,9 @@ class DockManager(QObject):
         if len(live) < 2:
             return False
         key = self._group_key(live, orientation)
+        # What a caller asked each of these docks to be, position for position, while the record of
+        # it stands: the landed split is compared against it, not against the arrangement's own ask.
+        asks = self._caller_ask_shares(live, orientation)
         previous: Optional[List[int]] = None
         raw: List[int] = []
         asked: List[int] = []
@@ -1281,7 +1374,11 @@ class DockManager(QObject):
                     # which is exactly the "one ask, one presented frame" accounting of ruling 10.34.
                     got = before
                 else:
-                    self._window.resizeDocks(live, asked, orientation)
+                    self._own_ask = True
+                    try:
+                        self._window.resizeDocks(live, asked, orientation)
+                    finally:
+                        self._own_ask = False
                     self._activate_layout()
                     if not self._window_alive():
                         return False
@@ -1291,24 +1388,122 @@ class DockManager(QObject):
                 # kept holding whatever an earlier group wrote.  Say what broke, and name the docks.
                 self._balance_notes[key] = "{0} could not be asked for a split: {1}".format(
                     ", ".join("'{0}'".format(one.tab_id) for one in live), exc)
+                # Not a refusal the current room and floors explain, so it is not anchored: the next
+                # pass that has nothing to say retires it rather than hiding behind its shape.
+                self._note_anchors.pop(key, None)
                 self._publish_balance_note()
                 return False
             if self._agrees(got, asked):
                 note = self._refusal_note(live, orientation, raw, asked, got, floors, side,
-                                          landed=True, owners=owners)
+                                          landed=True, owners=owners, overridden=overridden,
+                                          asks=asks)
+                shape = (int(side), tuple(floors), tuple(asks))
                 if note:
                     self._balance_notes[key] = note
+                    self._note_anchors[key] = shape
+                elif overridden is not None and self._note_anchors.get(key) == shape:
+                    # Nothing to report on *this* pass because the split on screen is already the one
+                    # the arrangement asked for -- which is what the pass that wrote the note delivered
+                    # a beat ago.  The caller's ask is still the thing being refused, and neither the
+                    # room nor the floors that decide that answer moved, so the line stays on record.
+                    # Without this, the replay a settle runs after its own ``resizeDocks`` clears the
+                    # only disclosure there is and a narrow ask goes silently.
+                    pass
                 else:
                     self._balance_notes.pop(key, None)
+                    self._note_anchors.pop(key, None)
+                for index, panel in enumerate(live):
+                    # A caller whose number is now the width on screen has nothing left to be told
+                    # about, and a record of a satisfied ask would report a refusal that is not
+                    # happening.  This is the only place the answer is measurable, so it is the only
+                    # place the record dies.
+                    if (asks[index] is not None and got and index < len(got)
+                            and abs(int(got[index]) - int(asks[index])) <= BALANCE_SLACK_PX):
+                        self._caller_asks.pop(str(panel.tab_id), None)
                 self._publish_balance_note()
                 return True
             if got == previous:
                 break
             previous = got
         self._balance_notes[key] = self._refusal_note(
-            live, orientation, raw, asked, got, floors, side, owners=owners)
+            live, orientation, raw, asked, got, floors, side, owners=owners,
+            overridden=overridden, asks=asks)
+        self._note_anchors[key] = (int(side), tuple(floors), tuple(asks))
         self._publish_balance_note()
         return False
+
+    def _watch_caller_asks(self) -> None:
+        """Keep a record of every ``resizeDocks`` this class did not make.
+
+        :meth:`_apply_balance` can only report a substitution it learns about, and the most common
+        one in this panel is a substitution it cannot learn about: an ask below a dock's own minimum
+        is clamped inside ``QMainWindowLayout``, the dock keeps the width its rows demand, no
+        ``Resize`` event is sent, and the settle timer that carries every other disclosure never
+        arms.  The caller is left holding a number that was never on screen.  So the window's own
+        entry point is wrapped once, by the manager that owns the window, and the ask is written
+        down before the layout gets the chance to refuse it.
+
+        The wrapper calls straight through and records; it does not decide anything.  The refusal is
+        read where the geometry is measurable -- :meth:`_apply_balance` -- and the record of an ask
+        that landed is dropped there, so a caller who got what it asked for leaves nothing on file.
+        Wrapping is idempotent by a marker on the function: a second manager over one window would
+        otherwise record the same ask twice, which is harmless but a lie about who is watching.
+        """
+        window = self._window
+        try:
+            original = window.resizeDocks
+        except Exception:  # pragma: no cover - a window that will not answer at all
+            return
+        if getattr(original, "_atv_caller_watch", False):
+            return
+
+        def resize_docks(widgets, sizes, orientation, *args, **kwargs):
+            out = original(widgets, sizes, orientation, *args, **kwargs)
+            if not self._own_ask:
+                try:
+                    self._record_caller_asks(widgets, sizes, orientation)
+                except Exception:  # pragma: no cover - a caller's list is not ours to police
+                    pass
+            return out
+
+        resize_docks._atv_caller_watch = True
+        try:
+            window.resizeDocks = resize_docks
+        except Exception:  # pragma: no cover - a window that will not be shadowed
+            pass
+
+    def _record_caller_asks(self, widgets: Sequence[QWidget], sizes: Sequence[int],
+                            orientation: Qt.Orientation) -> None:
+        """Write down the ask, then re-arm the trailing edge whether or not anything moved.
+
+        Only the question is kept, never the answer: the answer is whatever the next pass measures,
+        and an ask that lands is retired there.  The timer is armed even when the geometry came back
+        unchanged, because an ask the frame refused produces no resize event at all -- without this
+        beat there would be no moment at which the refusal could be read.
+        """
+        axis = "w" if orientation == Qt.Horizontal else "h"
+        for widget, wanted in zip(widgets, sizes):
+            if not isinstance(widget, TabPanel):
+                continue
+            try:
+                self._caller_asks[str(widget.tab_id)] = (int(wanted), axis)
+            except Exception:  # pragma: no cover - a size this class cannot name
+                continue
+        self._settle_balance.start()
+
+    def _caller_ask_shares(self, panels: Sequence[TabPanel],
+                           orientation: Qt.Orientation) -> List[Optional[int]]:
+        """The ask on record for each dock of this group, position for position, else ``None``.
+
+        Another axis is another question: a recorded width does not contradict a height ask, so the
+        pair is stored together and matched here.
+        """
+        axis = "w" if orientation == Qt.Horizontal else "h"
+        out: List[Optional[int]] = []
+        for panel in panels:
+            record = self._caller_asks.get(str(panel.tab_id))
+            out.append(int(record[0]) if record is not None and record[1] == axis else None)
+        return out
 
     @staticmethod
     def _agrees(got: Sequence[int], asked: Sequence[int]) -> bool:
@@ -1326,13 +1521,15 @@ class DockManager(QObject):
     def _refusal_note(panels: Sequence[TabPanel], orientation: Qt.Orientation,
                       raw: Sequence[int], asked: Sequence[int], got: Sequence[int],
                       floors: Sequence[int], side: int, landed: bool = False,
-                      owners: Optional[Sequence[str]] = None) -> str:
+                      owners: Optional[Sequence[str]] = None,
+                      overridden: Optional[Sequence[int]] = None,
+                      asks: Optional[Sequence[Optional[int]]] = None) -> str:
         """One line naming the split that could not be had, the dock that took the room, and whom
         it took it from -- with the axis spelled out in every clause.
 
-        Empty only when the group landed the split the arrangement actually asked for, which is the
-        case that needs no disclosure.  Everything else is a substitution, and 10.71 asks that a
-        substitution a caller cannot read not be one.
+        Empty only when the group landed the split the arrangement actually asked for *and* found no
+        other split standing where it landed.  Everything else is a substitution, and 10.71 asks that
+        a substitution a caller cannot read not be one.
 
         ``owners`` is the tab id of the member whose content sets each group's floor, position for
         position with ``panels``.  A tabbed group is measured as one rectangle, so the head dock is
@@ -1340,6 +1537,21 @@ class DockManager(QObject):
         650 px for what it holds" while the Advanced Render rows are what need it sends the reader to
         the wrong panel.  Where the two differ the clause names both, because the head is still the
         dock that is standing in the split.
+
+        ``overridden`` is the split this group was *found* in when a replay re-asked it, position for
+        position with ``panels`` -- what a caller's ``resizeDocks`` or a hand on a splitter managed to
+        leave on screen.  A group can land its own recorded ask to the pixel and still be refusing
+        something a caller asked for, and that is exactly the case a floor makes ordinary: an ask
+        below the minimum never moves the dock, so nothing about the landed geometry mentions it.
+        Comparing the found split against the landed one is what turns a silent substitution into a
+        reported one -- the half of the disclosure CONTRACT.md 10.116 promises and this function used
+        to skip.
+
+        ``asks`` is what a caller last asked each dock to be, position for position, from the record
+        :meth:`_record_caller_asks` keeps.  It catches the half that ``overridden`` cannot see: an
+        ask under the minimum never reaches the screen, so the found split and the landed one are the
+        same number and nothing about the geometry mentions the caller at all.  Comparing the landed
+        width against the ask is what makes a refusal the layout absorbed by itself reportable.
         """
         names = ", ".join("'{0}'".format(panel.tab_id) for panel in panels)
         axis = "width" if orientation == Qt.Horizontal else "height"
@@ -1349,6 +1561,10 @@ class DockManager(QObject):
         floors = [int(one) for one in (list(floors) + [0] * span)[:span]]
         owners = list(owners or []) + [panels[index].tab_id for index in range(span)]
         got = [int(one) for one in got]
+        over = ([int(one) for one in overridden][:span]
+                if overridden is not None and len(overridden) >= span else [])
+        want = ([None if one is None else int(one) for one in asks][:span]
+                if asks is not None and len(asks) >= span else [])
 
         def blamed(index: int) -> str:
             """The clause's subject: the dock in the split, plus the member that needs the room."""
@@ -1361,15 +1577,48 @@ class DockManager(QObject):
                   for index in range(span) if floors[index] > raw[index]]
         donors = [(index, raw[index] - asked[index])
                   for index in range(span) if raw[index] - asked[index] > 0]
+        replaced = [(index, over[index]) for index in range(span)
+                    if over and abs(over[index] - asked[index]) > BALANCE_SLACK_PX]
+        refused = [(index, want[index]) for index in range(span)
+                   if want[index] is not None and index < len(got)
+                   and abs(want[index] - got[index]) > BALANCE_SLACK_PX]
         short = sum(floors) - int(side) if any(floors) else 0
-        if landed and not takers and not donors and short <= 0:
+        if landed and not takers and not donors and not replaced and not refused and short <= 0:
             return ""
-        if landed:
+        if landed and not takers and not donors and short <= 0 and replaced:
+            # Nothing on the arrangement's own side was contradicted -- it landed exactly what it
+            # asked -- so the whole of the disclosure is that a caller put something else there.
+            lead = ("{0} was found split into {1} px of {2}, which is not the split on record; this "
+                    "arrangement lands {3} px".format(names, over, axis, asked))
+        elif landed and not takers and not donors and short <= 0:
+            # ...or that a caller asked for a split the frame never let onto the screen: the widths
+            # on the docks are the arrangement's own, and the only refusal here is the caller's.
+            lead = ("{0} stands at {1} px of {2}, which is the split this arrangement asked for; "
+                    "the split a caller asked for is not on screen".format(names, asked, axis))
+        elif landed:
             lead = "{0} holds {1} px of {2} instead of the {3} this arrangement asked for".format(
                 names, asked, axis, raw)
         else:
             lead = "{0} could not be split into {1} px of {2}".format(names, asked, axis)
         parts: List[str] = []
+        for index, found in replaced:
+            clause = ("{0} was left at {1} px of {2} by the ask that reached it and this "
+                      "arrangement lands it at {3} px: the recorded split outranks the one a caller "
+                      "asked for".format(blamed(index), found, axis, asked[index]))
+            if floors[index] and found <= floors[index] + BALANCE_SLACK_PX:
+                clause += ("; it sits on the {0} px its own content refuses to give up, so an ask "
+                           "under that is answered with the minimum and not with the ask".format(
+                               floors[index]))
+            parts.append(clause)
+        for index, wanted in refused:
+            clause = ("{0} was asked by a caller to be {1} px of {2} and stands at {3} px: the ask "
+                      "never reached the screen, and what is on it is the arrangement's own "
+                      "split".format(blamed(index), wanted, axis, got[index]))
+            if floors[index] and wanted < floors[index]:
+                clause += ("; {0} px of that is the minimum {1} refuses to give up, "
+                           "so an ask under it is answered with the floor and not with the "
+                           "ask".format(floors[index], blamed(index)))
+            parts.append(clause)
         if short > 0:
             binding = max(range(span), key=lambda index: (floors[index], index))
             parts.append("the {0} px of {1} the group holds is {2} px short of the {3} px its "
@@ -1405,11 +1654,20 @@ class DockManager(QObject):
     def balance_note(self) -> str:
         """Why the splits on screen are not the splits this arrangement asked for, or ``""``.
 
-        The companion of :meth:`restore_note`, and read the same way.  Two different things make
-        this non-empty, and both are substitutions the caller is entitled to know about:
+        The companion of :meth:`restore_note`, and read the same way.  Three different things make
+        this non-empty, and each is a substitution the caller is entitled to know about:
         :meth:`_apply_balance` giving up after :data:`BALANCE_PASSES` because a dock's own minimum
-        outranks the share the ratio offered it, and -- the case that used to be silent -- a split
-        that *did* land, but landed on the floor-fitted ask rather than on the ask the mode made.
+        outranks the share the ratio offered it; a split that *did* land, but landed on the
+        floor-fitted ask rather than on the ask the mode made -- the case that used to be silent; and
+        a replay taking back a split somebody else put on screen, whether they reached it by
+        :meth:`QMainWindow.resizeDocks` or by hand on a splitter, or an ask of theirs the frame
+        refused before it reached the layout at all.  The last is what a refused ask produces: a dock
+        that will not go under its own content sits still while the caller believes it moved, and the
+        only trace of the refusal is the geometry that came back -- which is why the ask itself is
+        recorded, and why the line stands for as long as that ask is unanswered.  That line outlives
+        the pass which wrote it for as long as the room and the floors it names are unchanged, because
+        the pass that puts the arrangement back is followed by one that finds the split already in
+        place, and that one would otherwise report the refusal cleared.
         The second one is what the Advanced Render panel does to the frame at the default window:
         the ratio promises 806 px and the rows take 177 of them, and the read back agrees with an
         ask that had already been cut, so the only way to see it is this note.  Empty whenever every
@@ -1517,12 +1775,27 @@ class DockManager(QObject):
                 held.add(self._group_key(live, orientation))
         self._balance_notes = {key: note for key, note in self._balance_notes.items()
                                if key in held}
+        self._note_anchors = {key: shape for key, shape in self._note_anchors.items()
+                             if key in self._balance_notes}
+        named = set()
+        for panels, _orientation, _sizes in self._balance_targets:
+            named.update(str(one.tab_id) for one in self._competing(panels, _orientation))
+        self._caller_asks = {tab_id: record for tab_id, record in self._caller_asks.items()
+                            if tab_id in named}
         self._publish_balance_note()
         moved = False
+        # A replay takes back a split somebody else put on screen, and the note has to say so -- but
+        # only when it really was somebody else.  A window resize arms this timer too, and there Qt
+        # moved the pair by itself rather than because a caller asked: the geometry found is a
+        # redistribution, not an overridden ask, and reporting it would spend the disclosure on a
+        # resize of the whole window.  :attr:`_geometry_stale` tells the two apart, read here before
+        # the pass below clears it.
+        from_caller = not self._geometry_stale
         for panels, orientation, sizes in reversed(self._balance_targets):
             live = self._competing(panels, orientation)
             before = self._extents(live, orientation)
-            self._apply_balance(live, orientation, sizes)
+            self._apply_balance(live, orientation, sizes,
+                                overridden=before if from_caller else None)
             if self._extents(live, orientation) != before:
                 moved = True
         stale = self._geometry_stale
@@ -1542,7 +1815,9 @@ class DockManager(QObject):
         when its own ask turned out to need no moving.
 
         A panel's own resize is the other way the arrangement leaves the screen, and until now it
-        was not a trigger at all.  A dock can be moved without touching the window -- by hand on a
+        was not a trigger at all.  A caller's ``resizeDocks`` is the third, armed at the wrapper
+        :meth:`_watch_caller_asks` installs, because an ask the frame clamps away sends no event here
+        or anywhere.  A dock can be moved without touching the window -- by hand on a
         splitter, by :meth:`atreeviewer.ui.main_window.MainWindow.set_layout_mode` from another
         group, by a ``resizeDocks`` a caller issues after a refusal -- and each of those left
         :meth:`balance_note` printing the ask and the answer of the geometry that used to be there.

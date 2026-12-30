@@ -1232,11 +1232,139 @@ class TestPanelWidthFloor(unittest.TestCase):
         self.assertGreaterEqual(viewport, demand,
                                 "the dock took a width that clips its rows")
         self.assertEqual(over, [])
+        # The disclosure is written on the settle beat the ask arms, and a settle needs wall clock:
+        # ``processEvents`` does not advance the clock, so the trailing edge has not expired however
+        # many turns are pumped.
+        _settle(SETTLE_MS + 40.0, 10)
+        over, viewport = self._over_viewport(tab)
         landed = abs(int(panel.width()) - max(1, demand // 3)) <= BALANCE_SLACK_PX
         if not landed:
-            self.assertTrue(self.docks.balance_note(),
+            note = self.docks.balance_note()
+            self.assertTrue(note,
                             "a split the floors outranked was delivered without a note")
-            self.assertIn("advanced_render:1", self.docks.balance_note())
+            self.assertIn("advanced_render:1", note)
+            # The ask has to be in the line, not merely the dock's name: the reader is owed the
+            # number that was refused, which is the only evidence the caller has that it never moved.
+            self.assertIn(str(max(1, demand // 3)), note)
+
+    def test_the_floor_follows_a_demand_that_changed_and_a_show_that_followed(self):
+        """Neither direction of a demand change may leave the written figure behind the rows.
+
+        The stale-*low* half of the merged-tree defect: the floated route came back from a real hide
+        and show floored at 92 px over an unfolded demand of 444 px, because the figure re-applied on
+        a show was the one the panel had derived while its rows were folded.  An unfolded panel then
+        stood in a viewport its own rows overfilled by 108 px and nothing refused the width -- the
+        silent clipping 10.116 is written against.  A fold is what changed the demand there, and
+        hiding the widest row is the same change on a branch that has no folds, so this guard bites
+        wherever the panel does.
+        """
+        tab = self._arp()
+        try:
+            demand = self._demand(tab)
+            # The body asks for the widest thing it holds, and that figure is usually a tie: several
+            # rows reach the same width at once, and on a branch with sections a heading or a note
+            # line holds it after the rows are gone.  So the parts to take away are read off the
+            # body's own layout -- every widget in it, nested boxes included -- and all of those at
+            # the maximum go off screen together.
+            parts = []
+            queue = [tab.host.layout()]
+            while queue:
+                box = queue.pop()
+                for index in range(box.count()):
+                    item = box.itemAt(index)
+                    child = item.widget() if item is not None else None
+                    if child is None:
+                        if item is not None and item.layout() is not None:
+                            queue.append(item.layout())
+                        continue
+                    parts.append(child)
+            widths = [int(one.minimumSizeHint().width()) for one in parts]
+            top = max(widths)
+            holders = [one for one, wide in zip(parts, widths) if wide == top]
+            self.assertTrue(any(wide < top for wide in widths),
+                            "every part of the body asks for one width, so none can be taken away")
+            for one in holders:
+                one.setVisible(False)
+            _settle(30.0, 8)
+            self.assertLess(tab.row_floor_width(), demand,
+                            "the demand stood where it was with the widest parts of the body gone")
+            self.assertEqual(int(tab.scroll.minimumWidth()), tab.row_floor_width(),
+                             "the written floor did not follow the rows down")
+            tab.hide()
+            _pump(4)
+            tab.show()
+            _pump(12)
+            for one in holders:
+                one.setVisible(True)
+            _settle(30.0, 8)
+            self.assertGreaterEqual(self._demand(tab), demand,
+                                    "the rows did not come back to what they demanded")
+            self.assertEqual(int(tab.scroll.minimumWidth()), tab.row_floor_width(),
+                             "a show left the panel under the demand its rows came back to")
+            # The figure the panel claims is the one it wrote, so no container can be holding an
+            # older number under the same minimum.
+            self.assertEqual(int(tab.scroll.property("atvFloorClaim")), tab.row_floor_width(),
+                             "the panel kept claiming the floor it stopped deriving")
+            over, viewport = self._over_viewport(tab)
+            self.assertGreaterEqual(viewport, self._demand(tab),
+                                    "the viewport came back narrower than the rows after a show")
+            self.assertEqual(over, [], "rows lost their right-hand controls at viewport %d"
+                             % viewport)
+        finally:
+            tab.hide()
+            _destroy(tab)
+
+    def test_a_fold_hands_the_room_back_and_an_unfold_asks_it_again(self):
+        """The floor is a live figure across a fold, a real hide and show, and an unfold.
+
+        Both halves of the merged-tree defect in one run, in the order a person meets them: frozen,
+        where the dock sat on the expanded 444 px while every section was shut and the panel column
+        kept 312 px of minimum nobody needed; and stale-low, where the same panel came back from a
+        hide and show floored at the folded figure.  Folding is the demand change that happens most
+        often in this panel, so the derivation has to answer it, hand the room back, and take it
+        again on the way out.
+        """
+        try:
+            from atreeviewer.ui import advanced_render as ar
+            ar.reset_fold_memory  # an attribute read, so a rename cannot make this silently skip
+        except Exception:
+            self.skipTest("this branch has no collapsible sections, so there is no fold to follow")
+        tab = self._arp()
+        try:
+            tab.resize(640, 780)
+            tab.show()
+            _pump(10)
+            keys = list(tab.section_keys())
+            self.assertTrue(keys, "the panel built no sections to fold")
+            open_floor = tab.row_floor_width()
+            for key in keys:
+                tab.set_section_open(key, False)
+            _settle(30.0, 8)
+            folded = tab.row_floor_width()
+            self.assertLess(folded, open_floor,
+                            "shutting every section handed no room back")
+            self.assertEqual(int(tab.scroll.minimumWidth()), folded,
+                             "the floor stood at the expanded figure while the panel was folded")
+            tab.hide()
+            _pump(4)
+            tab.show()
+            _settle(30.0, 8)
+            self.assertEqual(int(tab.scroll.minimumWidth()), tab.row_floor_width(),
+                             "a show during a fold wrote a floor the rows do not answer to")
+            for key in keys:
+                tab.set_section_open(key, True)
+            _settle(30.0, 8)
+            self.assertGreaterEqual(tab.row_floor_width(), open_floor,
+                                    "the unfolded panel asks for less than it did before the fold")
+            self.assertEqual(int(tab.scroll.minimumWidth()), tab.row_floor_width(),
+                             "an unfold after a real hide and show left the floor under the rows")
+            over, viewport = self._over_viewport(tab)
+            self.assertEqual(over, [], "rows lost their right-hand controls after refolding at "
+                                       "viewport %d" % viewport)
+        finally:
+            ar.reset_fold_memory()
+            tab.hide()
+            _destroy(tab)
 
 
 # ---------------------------------------------------------------------------

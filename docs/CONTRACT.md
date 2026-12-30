@@ -9726,6 +9726,27 @@ holds, 177 px more than the arrangement offered it; 177 px of width was taken fr
 `DockManager.balance_note_changed` 在空→非空的边上送到状态栏（`main_window._on_balance_note`），
 所以它是给用窗口的人看的，不只是给 `snapshot()` 看的。
 
+**地板是推导出来的，不是缓存出来的。** 与可折叠分区合并之后暴露出两半同一个毛病：`_floor_base`
+把面板展开时的数字当成作者钉的值留住，`max(need, base)` 于是永远取展开的那个数——折起来 dock 仍占
+468 px（`row_floor_width()` 已经报 132），而浮窗那条路反过来会在一次真正的 hide/show 之后回到 92 px，
+把展开的面板留在自己的 demand 之下（视口 324 里 32 行越界，最差 432）。修法是一个机制管两头：面板
+在自己的滚动区上盖一个 `dock_manager.FLOOR_CLAIM`（动态属性 `atvFloorClaim`），意思是"这个下限是我
+从行里推导的，我会重新推导它"；`_apply_content_floor` 见到盖了章的区域就照面板当前的推导值走，
+`max` 只留给没盖章的作者钉值。推导的时机是需求变化的时机——`showEvent`、重建、以及 `host` 自己的
+`LayoutRequest`（`AdvancedRenderTab.eventFilter` 里 `layout().activate()` 之后重算），不是只有开窗那一次。
+实测（1280x800 tabs，viewport 与 ARP 同开）：展开 floor 444 / dock 468 / 窗口 828，全部折起 floor 132 /
+dock 156 / 窗口 516，折过再展开回到 444 / 468 / 828，`atvFloorBase` 全程 `None`，七个相位的 viewport
+都不小于 `host.minimumSizeHint().width()`。
+
+**被框架自己吞掉的 ask 也要说话。** 原来只有"地板压过排布的报价"才写 note；integrate 把行收窄之后
+dock 下限（468）落到 tabs 报价（473）之下，于是 `resizeDocks(144)` 被 Qt 就地夹回原样——没有 resize
+事件、没有 replay、什么也没说。现在 `DockManager` 在自己拥有的窗口上包一层 `resizeDocks`
+（`_watch_caller_asks`），把调用方要的数记进 `_caller_asks`，`_refusal_note` 拿落地的宽度同它比：只要
+那个 ask 还没被满足，note 就在，并且点名被拒的数（实测 `'advanced_render:1' was asked by a caller to be
+144 px of width and stands at 473 px ... 468 px of that is the minimum 'advanced_render:1' refuses to give
+up`）。note 另有一条存续规则：写下它的那一相位把 `(side, floors, asks)` 记进 `_note_anchors`，随后那次
+只用来确认"排布已经回来了"的 replay 若三样都没变就保留这句话，而不是把唯一的报告清掉。
+
 **没有覆盖到什么。**
 
 1. 只管**宽度**。竖向仍然是滚动面板：地板不保证一行在 158 px 高的 dock 里全部可见（`split_v` 实测
@@ -9740,8 +9761,9 @@ holds, 177 px more than the arrangement offered it; 177 px of width was taken fr
    写进去的下限**退回**作者原来的值，而不是留在 626。
 5. 数字是**逻辑像素、副屏 DPR 1.0**（10.114）。同一块面板在主屏 DPR 1.75 上占 1138 设备像素，别把
    两屏的数混着用。
-6. 本节不新增门禁文件；守住这条下限的三例在 `tests/test_ui_docks.py`
-   （`TestPanelWidthFloor`），断言的全是关系（地板 == demand + 边框、被拒的 resize 交付的是
+6. 本节不新增门禁文件；守住这条下限的五例在 `tests/test_ui_docks.py`
+   （`TestPanelWidthFloor`：原有三例，另加"最宽的那几块离屏→一次真正的 hide/show→回到屏上"的推导跟随，
+   和"全部折起→hide/show→展开"的折叠跟随；后者在没有分区的分支上按 import 探针跳过），断言的全是关系（地板 == demand + 边框、被拒的 resize 交付的是
    `minimumSizeHint`、没有一行的 demand 超过它拿到的视口），所以改一行宽度不会误伤门禁。九缺陷的
    总守卫套件与它的路由是 10.115 的事，量测窗口不许映射是 10.114 的事。
 

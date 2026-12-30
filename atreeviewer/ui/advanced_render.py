@@ -230,7 +230,7 @@ from __future__ import annotations
 import weakref
 from typing import Any, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFrame, QHBoxLayout,
@@ -238,7 +238,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import arp_sections, arp_strings, arp_vector, icons, theme
-from .dock_manager import ascii_slug
+from .dock_manager import FLOOR_CLAIM, ascii_slug
 
 #: The tab kind registered by :data:`atreeviewer.ui.main_window.TAB_KINDS`.
 TAB_KIND = "advanced_render"
@@ -1131,6 +1131,10 @@ class AdvancedRenderTab(QWidget):
         self._last_refusal = ""
         self._missing_door = ""
         self._disposed = False
+        #: Guards the re-derivation of the width floor against itself: writing a minimum invalidates a
+        #: layout, and a layout that has to be re-read must not be re-read from inside its own answer.
+        #: See :meth:`eventFilter`.
+        self._flooring = False
         self._syncing = False
         #: Counts the commands of this panel's own that are in flight, so the session's echo of
         #: one does not read back as somebody else's write.  See :meth:`_on_session_event`.
@@ -1177,6 +1181,10 @@ class AdvancedRenderTab(QWidget):
         # The rows are what make this panel wide, and they only exist from the line above, so the
         # width floor is written here and nowhere earlier.  See :meth:`_apply_row_floor`.
         self._apply_row_floor()
+        # ...and that is not the last time it is written.  A heading that folds, a note line that
+        # gains a sentence and a row that is rebuilt in place all change what these rows demand, and
+        # none of them is a show, so the body is asked directly whenever it needs re-laying-out.
+        self.host.installEventFilter(self)
 
         # The table's defaults are the starting display only for a panel with nothing to ask.  A
         # session that answers for its own state is read at once, because a panel mounted over a
@@ -2378,11 +2386,15 @@ class AdvancedRenderTab(QWidget):
         given a narrower widget to paint into, and that is the whole mechanism -- the panel stops
         being able to stand in a shape where its own rows are cut.
 
-        Idempotent, because this runs on a show: writing the same number again is skipped, so a panel
-        that is shown, hidden and shown again does not ask its container for a new size each time.
-        It cannot make a panel narrower than an owner already asked for either -- raising a minimum is
-        the only move made here -- so :meth:`atreeviewer.ui.dock_manager.DockManager._apply_content_floor`
-        reads this figure back as the panel author's own ``_floor_base`` and keeps it.
+        Idempotent, because this runs on a show and on a layout request: writing the same number
+        again is skipped, so a panel that is shown, hidden and shown again does not ask its container
+        for a new size each time.  The move is deliberately *not* one-way, and it cannot be -- a
+        figure that only ever grows is the frozen floor this method exists to prevent, so a fold that
+        takes rows out of the body hands their room back to the viewport and the unfold asks for it
+        again.  :meth:`atreeviewer.ui.dock_manager.DockManager._apply_content_floor` is told which
+        case it is looking at by :data:`~atreeviewer.ui.dock_manager.FLOOR_CLAIM`, written here next
+        to the number: a claimed minimum is a derived figure an arrangement may move in either
+        direction, where an unclaimed one is a pin only its author may move.
         """
         need = self.row_floor_width()
         if need <= 0:
@@ -2390,9 +2402,43 @@ class AdvancedRenderTab(QWidget):
         try:
             if int(self.scroll.minimumWidth()) != need:
                 self.scroll.setMinimumWidth(need)
+            stored = self.scroll.property(FLOOR_CLAIM)
+            if stored is None or int(stored) != need:
+                self.scroll.setProperty(FLOOR_CLAIM, need)
         except Exception:  # pragma: no cover - area torn down
             return 0
         return need
+
+    def eventFilter(self, obj, event):  # noqa: N802 - Qt naming
+        """Re-derive the width floor whenever the panel's own body asks to be laid out again.
+
+        A fold is neither a resize nor a show: the heading hides its body, the body's layout notices,
+        and the panel is left standing in a container that still holds the room the rows it just
+        stopped showing asked for -- and the same gap the other way round when an unfold brings wider
+        rows back with no show event to re-read them.  Every route into either state ends at this one
+        Qt event, so a single filter on the body covers the folds, the note lines, a rebuilt row and
+        any change of shape added hereafter, which is why this is a layout hook rather than a call
+        site in each of them.
+
+        The layout is activated before the figure is read because a filter runs *ahead* of the default
+        handler, and an unactivated layout is one still answering with the old minimums.  Writing a
+        minimum invalidates the container's layout rather than the body's, so this read cannot come
+        back as a second request of the same filter; :attr:`_flooring` is the cheap belt for that, and
+        ``False`` is always returned so Qt still finishes the event it was offered.
+        """
+        if (obj is self.host and not self._disposed and not self._flooring
+                and event.type() == QEvent.LayoutRequest):
+            self._flooring = True
+            try:
+                layout = self.host.layout()
+                if layout is not None:
+                    layout.activate()
+                self._apply_row_floor()
+            except Exception:  # pragma: no cover - body torn down mid-request
+                pass
+            finally:
+                self._flooring = False
+        return False
 
     # ---------------------------------------------------------------- lifecycle
     def showEvent(self, event) -> None:  # noqa: N802 - Qt naming
