@@ -63,8 +63,7 @@
 // A deferred pass has no varyings: one full-screen triangle covers texels written by
 // many different draws. So the visibility texel is resolved back to its surface:
 // draw id -> ArpDraw -> the primitive's three slots inside this record's range -> the
-// three vertex records -> barycentric weights from the world position the depth buffer
-// gives back.
+// three vertex records -> barycentric weights from the triangle the camera projects.
 // Both rasters name the primitive the same way. arp_mesh.wgsl derives it as
 // prim_base + slot / 3u over the same index list; the indexed arm that draws today --
 // arp_mesh_indexed.wgsl, reached by draw_indexed from the visibility stage -- reads it
@@ -72,12 +71,25 @@
 // re-derivation of it, and the subtraction of prim_base at the read-back is what turns
 // that shared name back into the draw-local slot both helpers index by.
 //
-// The weights are the rasterizer's own: the three corners go back through the camera
-// matrix the visibility raster drew with, the fragment centre is taken as exact, and the
-// area ratios are formed in the projected plane and divided by each corner's clip.w. That
-// is what mesh.wgsl's hardware interpolation does, and it is the only form that survives a
-// card seen near edge-on -- see arp_shade_barycentric for the measurement that moved this
-// pass off the depth buffer. The cost is three matrix multiplies per shaded texel.
+// The weights are the rasterizer's own (dev8d, porting dev6's 6c510db): the three corners
+// go back through the camera matrix the visibility raster drew with, the fragment centre
+// is taken as exact, and the area ratios are formed in the projected plane and divided by
+// each corner's clip.w. That is what the hardware interpolation the visibility raster's
+// alpha-margin rule just measured the texel with does, and it is the only form that
+// survives a card seen near edge-on. The form this file used before -- a world-space
+// barycentric of the point arp_depth unprojects at the texel -- is algebraically the
+// same thing in exact arithmetic, and it diverges on exactly one triangle: a card seen
+// near edge-on, whose short world axis is a few thousandths of a unit while the whole
+// scene window sits in depth 0.993 to 0.996. The rebuilt point misses that plane by more
+// than the sliver is long, the dot-product form divides by |e0 x e1|^2 of it and hands
+// back weights around plus-minus 30, and a uv interpolated with them lands somewhere
+// else in the atlas -- which the alpha-margin rule above then answers with a discard,
+// and the texel that the visibility raster correctly handed to this card comes out black
+// anyway. Measured on the tier D cherry at 1280x720: with the margin rule in the
+// visibility raster alone, 18 of the 94 pure-black texels survived, every one of them a
+// winner whose hardware uv kept the fragment while the reconstructed uv sampled the
+// transparent margin (wmin at or under 0). With the weights on the projected plane the
+// census goes to zero. The cost is three matrix multiplies per shaded texel.
 //
 // A full-screen triangle has no implicit gradients, so EVERY texture read here is
 // either a textureLoad with an integer coordinate or a textureSampleLevel with an
@@ -111,42 +123,22 @@
 // ---------------------------------------------------------------------------
 // What this pass cannot do yet, and where it shows up
 // ---------------------------------------------------------------------------
-// * An alpha clipped quad occludes the surface behind it in the visibility raster,
-//   which binds no material and so cannot run the clip test. The quad's texels survive
-//   the raster, get clipped here, and go back to the clear value: a hole instead of the
-//   background surface. The fix is an alpha-aware visibility pass, in arp_mesh.wgsl and the
-//   raster's visibility stage; requested of dev1 in cache/handoff/dev1.md, and nothing this
-//   pass does can reach it, because by the time this shader runs the depth behind the hole
-//   is already gone.
-//   What this bullet used to claim about it, and what a re-measurement after the weight fix
-//   says: the black pinpricks on the tier D cherry at 1280x720 with the AA chain inert (258
-//   such texels in the shipped frame, 422 there, 419 of them not dark in shipped) are NOT
-//   this hole, and the sentence "a texel clips here exactly when mesh.wgsl clips it" does not
-//   hold for this asset. Both tier D materials are Megaplant rows (MODEL_LEAVES over 99129 of
-//   the 104197 hit texels, MODEL_TRUNK over the rest), and common.wgsl forces alpha to 1 for a
-//   Megaplant material and refuses the clip test for it -- so shaded.clipped is never true
-//   here, in this pass or in mesh.wgsl, and the discard below cannot have been reached:
-//   marking that branch magenta paints one texel.
-//   Some of the 422 WERE the weights, and the weights are fixed above: the inert frame goes to
-//   289 dark texels, and the shipped frame stays byte for byte the picture it was. The 264 of
-//   them that are still dark here and bright in shipped are not this pass's failure either,
-//   measured four ways on the fixed build. All 264 are hits, and all 264 reach material_eval
-//   and write a value, so none is a discard and none is a hole left open here. Their weights
-//   are in range (marking an out of range weight paints three of them), so the primitive the
-//   raster named is the primitive covering the texel. 109 of them sample a map alpha under 0.5
-//   and 104 of them come out of material_eval with a base colour under 0.02 although the raw
-//   map texel is bright: the uv sits inside its own card's transparent margin. 209 of them are
-//   further in uv from every neighbouring hit than an atlas cell, on a primitive that owns no
-//   other texel (19 of their 874 hit neighbours share the primitive). One texture, one sampler,
-//   and both paths sample textureSampleLevel at Frame.mip -- which nothing writes, so both read
-//   mip 0 -- so a margin cannot be the winner here and bright in mesh.wgsl at the same place.
-//   The two rasters disagree about which primitive wins these texels. That is a visibility
-//   question, and the answer is the alpha-aware pass this bullet already asks for: a margin
-//   that could not take the texel in the first place leaves the card behind it, which is what
-//   shipped shows. It belongs to arp_mesh.wgsl and the visibility stage, and nothing in this
-//   file can recover a surface the raster never wrote.
-//   The hole this bullet describes is also still real for an asset whose material is a standard
-//   row with a threshold -- tier D simply has none, which is why the discard branch stays.
+// * An alpha clipped quad used to occlude the surface behind it in the visibility
+//   raster, which bound no material and so could not run the clip test. The quad's
+//   texels survived the raster, got clipped here, and went back to the clear value: a
+//   hole instead of the background surface. dev8d moved the fix where it belongs, into
+//   the indexed visibility raster (arp_mesh_indexed.wgsl's alpha-margin rule): a margin
+//   fragment loses the texel there, the surface behind it wins, and by the time this
+//   pass runs the texel names a surface that survives its own clip. This pass's discard
+//   below stays, and is still the owner of the clip for anything the raster admits: a
+//   texel whose winner fails the clip HERE now means the two rasters disagreed about
+//   the fragment, which is a defect to diagnose, not the design. The non-indexed
+//   fallback raster keeps the pre-dev8d behaviour -- documented as the known defect it
+//   is in arp_mesh.wgsl's header.
+//   The discard below is in any case unreachable for a Megaplant material: common.wgsl
+//   forces alpha to 1 for the row and refuses the clip test for it, so shaded.clipped is
+//   never true here in this pass or in mesh.wgsl, and tier D is Megaplant rows over
+//   99129 of its 104197 hit texels.
 // * No motion vectors: SPEC 5 gives TAA the previous frame's view_proj, so a moving
 //   camera reprojects the whole buffer, which is dev5's problem, not this one.
 // * The ground has no material row, so it is lit with two constants instead of a table
@@ -271,6 +263,26 @@ fn arp_shade_frag_ndc(cam: ArpCamera, coord: vec2i) -> vec2<f32> {
     );
 }
 
+// The rasterizer's own corner positions. A hardware raster does not interpolate on the
+// ndc coordinates as given: it first quantizes every projected position to a fixed-point
+// sub-pixel grid -- 1/256 of a framebuffer pixel, the 8 sub-pixel bits Vulkan guarantees
+// -- and both its coverage test and its varying interpolation then run on the quantized
+// corners. For most triangles the quantization is noise; for the sliver this pass exists
+// to shade it is not: a card seen edge-on projects 0.2-0.7 texels wide, half a sub-pixel
+// step moves its edges a visible fraction of that, and the texel centre can sit inside
+// the quantized triangle while outside the exact one. The reconstruction therefore snaps
+// the same way, measured on the tier D cherry at 1280x720: at the one sliver where the
+// exact positions gave weights of (1.32, -0.04, -0.27) -- the fragment outside the
+// reconstructed triangle, the uv extrapolated into the atlas's transparent margin -- the
+// 1/256 snap gave (0.57, 0.05, 0.38) and matched the hardware's own implied weights
+// there to 1.7e-5 in uv.
+fn arp_shade_snap_ndc(cam: ArpCamera, n: vec2<f32>) -> vec2<f32> {
+    let size = vec2<f32>(cam.screen.x, cam.screen.y);
+    let fb = vec2<f32>((n.x * 0.5 + 0.5) * size.x, (0.5 - n.y * 0.5) * size.y);
+    let q = floor(fb * 256.0 + vec2<f32>(0.5, 0.5)) / 256.0;
+    return vec2<f32>(2.0 * q.x / size.x - 1.0, 1.0 - 2.0 * q.y / size.y);
+}
+
 // Weights of a fragment inside the triangle n0 n1 n2, measured where the raster measured
 // it: in the PROJECTED plane, from the fragment centre and the corners' ndc positions, by
 // the 2D area form.
@@ -312,6 +324,19 @@ fn arp_shade_barycentric(n0: vec2<f32>, n1: vec2<f32>, n2: vec2<f32>,
     // away to be seen. Measured on the ShadowFrameTest wall (a 4.8-unit triangle seen
     // obliquely): the swapped weights moved the rebuilt point up to 2.5 world units, and
     // the wall's cast shadow with it, a whole square away from where the light put it.
+    // u is corner 1's weight: cross e2 with e1 and the n0 term drops out, so
+    // (e2 x e1) / (e0 x e1) = u in p - n0 = u * e0 + v * e1. v is corner 2's weight,
+    // by the symmetric argument against e0. dev8e measured the swapped spelling --
+    // v holding corner 1's cross product and u corner 2's -- on the tier D cherry at
+    // 1280x720: at every one of the 70 residual pure-black texels the returned weights
+    // were corner 1 and 2's exchanged (measured w [0.083, 0.107, 0.810] against the
+    // hardware's implied [0.085, 0.806, 0.110] at the same texel), every affected uv
+    // landed in the atlas's transparent margin though the hardware uv was fully opaque
+    // (map alpha 0.0 against 0.995), and shade_fragment's clip then discarded the
+    // fragment the visibility raster had admitted -- the texel went back to the clear
+    // value and came out pure black. With the weights assigned as below the rebuilt uv
+    // matches the hardware's to 2.4e-3 worst case over those 70 texels, which is
+    // sub-pixel snapping, and the atlas alpha agrees with the raster's own sample.
     let u = (e2.x * e1.y - e2.y * e1.x) / den;
     let v = (e0.x * e2.y - e0.y * e2.x) / den;
     return vec3<f32>(1.0 - u - v, u, v);
@@ -464,7 +489,9 @@ fn arp_shade_asset(coord: vec2i, position: vec4<f32>) -> vec4<f32> {
     let i0 = select(1.0, 1.0 / c0.w, abs(c0.w) > 1.0e-6);
     let i1 = select(1.0, 1.0 / c1.w, abs(c1.w) > 1.0e-6);
     let i2 = select(1.0, 1.0 / c2.w, abs(c2.w) > 1.0e-6);
-    let lw = arp_shade_barycentric(c0.xy * i0, c1.xy * i1, c2.xy * i2,
+    let lw = arp_shade_barycentric(arp_shade_snap_ndc(arp_camera, c0.xy * i0),
+                                   arp_shade_snap_ndc(arp_camera, c1.xy * i1),
+                                   arp_shade_snap_ndc(arp_camera, c2.xy * i2),
                                    arp_shade_frag_ndc(arp_camera, coord));
     // A varying is constant along a ray, not across the screen: each corner's weight has to
     // be divided by its own clip.w before the sum is normalised, which is the difference
