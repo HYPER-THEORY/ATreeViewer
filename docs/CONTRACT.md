@@ -9222,8 +9222,8 @@ preferred_features=...)`；`_record_preferred_grant` 把结果读回设备对象
 **三条律都不是措辞偏好，而是量出来的三件坏事**（全部在 `966f441` 上实测）：
 
 - 面板逐字抄 `params.py` 的 description 当 tooltip。50 个参数里 47 个的 description 超过
-  80 字符，最长的是 `vis.cells` 的 2817 字符。`advanced_render.py:843` 把这条文本交给
-  `:546` 的 `_single_line`，而它按自己的 200 字符默认值硬截在词中；`:564` 的 `_marked_tip`
+  80 字符，最长的是 `vis.cells` 的 2817 字符。`advanced_render.py` 把这条文本交给
+  `_single_line`，而它按自己的 200 字符默认值硬截在词中；`_marked_tip`
   再把门禁短句拼在前面。在 offscreen 上真建一块 `AdvancedRenderTab` 数下来：189 条非空
   tooltip，其中 118 条超 80 字符，最长 318 字符（一条 `_GateNameLabel`）。
 - `shadow.mode` 那一行的下拉显示 `pcf` / `pcss` / `vsm`（同一块面板上读到的 itemText），

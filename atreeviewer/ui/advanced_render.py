@@ -576,8 +576,6 @@ def row_section(heading: str = "", title: str = "") -> str:
 # ---------------------------------------------------------------- quiet lane
 # The gate lane answers "does a pass read this key".  This lane answers what a person holding a
 # slider is really asking -- "will the picture change" -- for the cases the gate table cannot see.
-# It lives here rather than in ``params.py`` for two reasons: that file's copy is frozen for this
-# round, and three of the four cases are not switch states at all, so no gate could carry them.
 
 # It lives here rather than in ``params.py`` because none of the three cases left is a switch state a
 # gate could carry: two are facts about the uniform table and about a composition rule, and the third
