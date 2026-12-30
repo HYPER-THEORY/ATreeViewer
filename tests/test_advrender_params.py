@@ -404,9 +404,10 @@ PANEL_SCREEN_PX = 756
 VECTOR_FIELD_PX = 185
 
 #: The widest a float row's own field ever wants to be, measured across all 28 float rows on the
-#: merged tree: 106 px at one decimal place, 112 at two, 118 at three and 124 at four
-#: (``ground.offset`` and ``shadow.vsm_min_variance``).  Pin a row's field narrower than this and
-#: the panel is pinning it below what the table asks for.
+#: merged tree with the pin lifted and the row laid out in a shown tab: the natural ``sizeHint``
+#: histogram is 105 px (2 rows), 111 (15), 118 (9) and 124 (2 -- ``ground.offset`` and
+#: ``shadow.vsm_min_variance``, both four places).  Pin a row's field narrower than this and the
+#: panel is pinning it below what the table asks for.
 FLOAT_FIELD_FLOOR_PX = 124
 
 #: Labels the table ships more than once that the screen rule does NOT clear, carrying the
@@ -707,7 +708,11 @@ class TableModelTest(unittest.TestCase):
         for the measurement that killed the claim.  What defect 7 asks for is one width and one
         right edge, and the right edge is a property of the row, not of this number: the field is
         right aligned against the reset mark, so it ends where the colour and direction frames
-        end however wide it is.
+        end however wide it is.  Measured at the 420 px panel, where every row is given 432 px:
+        the float frame, :class:`_VectorField` and :class:`arp_vector.VectorTriple` all span
+        row-local 283..406, 222..406 and 222..406, and the Z cell of both vector rows ends at 390.
+        ``test_advrender_panel.test_the_vector_rows_share_one_column_grid`` is the live gate for
+        that edge; this one only pins the measure the box is fixed to.
         """
         pitch, column = _panel_geometry()
         self.assertEqual(pitch, 42,
