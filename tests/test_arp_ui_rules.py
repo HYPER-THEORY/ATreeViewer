@@ -281,10 +281,12 @@ KNOWN_PENDING = (
         why="246 chars (MASTER_OFF_NOTE at advanced_render.py:273) printed as arpGateNote, the "
             "third paragraph, and the reason the panel's inertness has to reach the status bar and "
             "the tooltip instead of the layout.  Registered against dev6 because the round-3 fleet "
-            "table gives them the deletion; the file that prints the three paragraphs is "
-            "advanced_render.py, which dev7 / arp-ui-integrate is rewriting and which still "
-            "builds all three -- the slot that closes this row is whichever of the two touches "
-            "_note_labels"),
+            "table gives them the deletion and their branch does delete it "
+            "(arp-ui-sentences moves the two INERT_NOTES strings and MASTER_OFF_NOTE to "
+            "fidelity_notes); the file that prints them is advanced_render.py, and "
+            "arp-ui-integrate as it stands still builds all three into self._note_labels at its "
+            "own :1565 -- so which of the two lands last decides whether this row closes or "
+            "reopens, and that is a merge-order fact, not a passing gate"),
     Pending(
         gate="tooltip", key="panel:tooltip-ceiling",
         owner="dev7 / arp-ui-integrate", contract="10.113",

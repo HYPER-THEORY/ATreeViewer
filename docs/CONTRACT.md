@@ -9573,6 +9573,12 @@ main 上直接发红的门禁报的是噪声而不是缺陷，于是每条欠账
 | `display-token` | 2 | dev7 / arp-ui-integrate | 10.113 | 两个 mode 下拉显示 3 条与 4 条小写 token，而同板 AO 组打印 GTAO/DFAO/TAA |
 | `wheel` | 3 | dev7 / arp-ui-integrate、dev3 / arp-ui-tooltip-gate | 10.113 | `advanced_render.py:864` 裸 `QSlider`、`:855` 裸 `QCheckBox`、`material_editor.py:730` 裸 `QCheckBox` |
 
+一处合并顺序上的真问题，写在这里而不是藏在账里：`prose` 三条记给 dev6 / arp-ui-sentences，
+他们的分支确实把两段 `INERT_NOTES` 与 `MASTER_OFF_NOTE` 搬去了 `fidelity_notes`；而
+`arp-ui-integrate` 现在的样子仍在它自己那份 `advanced_render.py:1565` 把三段建进
+`self._note_labels`。两支落地的先后决定这三行是关掉还是重新打开，所以本文件把它记成一条欠账
+而不是"已经解决"——一道由合并顺序而不是由代码回答的门禁，不是门禁。
+
 上一轮登记的 `hint-jargon` 3 条与 `label:enable` 1 条本轮不在名单里，各自的原因也不同：前者
 的三处 hint 已经在表里被改写（`_hint_jargon_sites()` 现在实测返回空，名单若还留着它们就会
 被下面的 stale 断言当场抓出），后者是产品已经用 22 字符上限把 `enable` 判为合规（见第一段）。
