@@ -229,9 +229,12 @@ QToolButton::menu-indicator { image: none; width: 0px; }
     # 14, centred on it, so the 8x14 ``accent`` knob with its ``border`` frame reads square.
     # The vertical pair mirrors it (wide cell, 2px groove, and the pages flipped because the
     # style maps sub-page to the handle's top for a vertical slider) -- both verified on an
-    # offscreen grab, cache/arp_theme_shot.  What the sheet cannot do is route events: the
-    # wheel is handed back to the scroll area by the widget's own wheelEvent, in
-    # advanced_render.py, exactly as icons.ThemedComboBox and _ARPSpinBox already do (10.53).
+    # offscreen grab (the picture lived under gitignored cache/ and cannot be opened from a
+    # clone; the shipped sheet itself is what tools/check_ascii.py and this file's own radius
+    # assertions read back).  What the sheet cannot do is route events: the wheel is handed
+    # back to the scroll area by the widget's own wheelEvent override in advanced_render.py --
+    # _ARPSlider, exactly as _ARPField, icons.ThemedComboBox and icons.ThemedDoubleSpinBox do
+    # (10.53).
     # The pages below are authored for the default non-inverted slider: horizontal sub-page is
     # the left of the handle, and for a vertical handle the style maps sub-page to the strip
     # above it, so the accent lands on add-page there.

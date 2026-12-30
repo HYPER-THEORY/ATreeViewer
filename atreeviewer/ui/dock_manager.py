@@ -168,7 +168,8 @@ LAYOUT_VERSION = 5
 #: It is arithmetic on the ask only.  What stops a dock from being *made* narrower than its
 #: content is the dock's own minimum, which :meth:`DockManager._apply_content_floor` writes from
 #: what the mounted panel asks for -- measured before that, a 700 px window drove the Advanced
-#: Render dock to 99 px of a 575 px body, so the ratio below was a wish the layout never kept.
+#: Render dock to 99 px of a body whose rows demand 432 px, so the ratio below was a wish the
+#: layout never kept.
 MIN_COLUMN_W = 360
 
 #: Default width ratio of the 3D Viewport to the Hierarchy Outliner panel column.
@@ -176,8 +177,8 @@ VIEWPORT_RATIO = 1.7
 
 #: Least room the 3D Viewport keeps, whatever the panels beside it demand.  It exists because
 #: :meth:`_apply_content_floor` made the panels expensive: measured on this tree with all four
-#: panels mounted in a 1280 px window, the Advanced Render column asks 650 (614 px of rows + a
-#: 12 px bar + 24 px of tab), and the frame was handed whatever the column left -- ``tabs`` 629,
+#: panels mounted in a 1280 px window, the Advanced Render column asks 468 (a 432 px body + a
+#: 12 px bar), and the frame was handed whatever the column left -- ``tabs`` 629,
 #: ``grid`` 291, ``split_h`` **93**.  A 93 px canvas cannot show a tree: the status readout card
 #: alone is 126 px wide plus its 6 px margin, the frame-time card wants ~208 px over a live frame
 #: and the placeholder label 102, so 224 px is where the frame's own overlays start clipping.
@@ -910,12 +911,12 @@ class DockManager(QObject):
         side is cut off" -- is not the ratio.  :meth:`_frame_shares` already asks for
         :data:`MIN_COLUMN_W`, and the dock obeys nothing but its own minimum.  A
         ``QScrollArea`` answers ``minimumSizeHint`` with its *own* chrome and never with what it
-        holds: measured on the Advanced Render panel on this tree, the body asks 614 px, the area
+        holds: measured on the Advanced Render panel on this tree, the body asks 432 px, the area
         answers 24 through :meth:`minimumSizeHint` (and 24 again with a floor written, which is
         the whole reason the defect was invisible to every reader of that number), while the
-        property that actually moves is :meth:`minimumWidth`: 54 unread, 626 floored, and the dock
-        on top of it 650 -- beside an outliner that says 274 and a material editor that says 337.
-        ``setWidgetResizable(True)`` then *forces* that 614 px body into whatever width the area
+        property that actually moves is :meth:`minimumWidth`: 0 unread, 444 floored, and the dock
+        on top of it 468 -- beside an outliner that says 274 and a material editor that says 337.
+        ``setWidgetResizable(True)`` then *forces* that 432 px body into whatever width the area
         was handed, and with the horizontal bar switched off there is no bar to appear when it does
         not fit: 50 of 50 rows lost their reset mark past the panel's edge.
 
