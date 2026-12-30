@@ -15,14 +15,21 @@ Layout modes
     grid     two columns, panels split vertically inside each column
 
 Who decides how wide a panel is
-    Two numbers, and they are not the same one.  ``VIEWPORT_RATIO`` and ``MIN_COLUMN_W`` choose the
-    *share* of the window the frame and the panel column are asked to take; a dock then obeys
-    nothing but its own minimum, which is why a column can be promised 474 px and delivered 99.  So
-    :meth:`DockManager._apply_content_floor` writes down the width a scrolling panel hides from its
-    own ``minimumSizeHint``, :meth:`DockManager._extent_floor` reads the figure for the whole tabbed
-    group rather than for the head dock, and :meth:`DockManager._fit_shares` fits the ask to what
-    that leaves.  Where the split still cannot be had, :meth:`DockManager.balance_note` says so
-    instead of a panel quietly losing its right-hand column.
+    Three numbers, and they are not the same ones.  ``VIEWPORT_RATIO`` and ``MIN_COLUMN_W`` choose
+    the *share* of the window the frame and the panel column are asked to take; ``MIN_VIEWPORT_W``
+    is the floor under the share that shows the plant, so a panel's rows cannot eat the viewport;
+    and a dock then obeys nothing but its own minimum, which is why a column can be promised 474 px
+    and delivered 99.  So :meth:`DockManager._apply_floors` writes the floor a scrolling panel hides
+    from its own ``minimumSizeHint`` (:meth:`DockManager._apply_content_floor`) beside the floor the
+    frame needs (:meth:`DockManager._apply_frame_floor`), :meth:`DockManager._extent_floor` reads
+    the figure for the whole tabbed group rather than for the head dock, and
+    :meth:`DockManager._fit_shares` fits the ask to what that leaves by trimming the members that
+    are furthest above their own floor rather than the ones that happen to be listed first.  Where
+    the split still cannot be had, :meth:`DockManager.balance_note` says which dock's rows took the
+    room and from whom, instead of a panel quietly losing its right-hand column.  A panel that knows
+    its own rows -- the Advanced Render panel, since CONTRACT.md 10.116 -- states that minimum itself
+    on the scroll area, so a container which is not this class refuses a clipping size too; this
+    module's write then lands on the same number and adds only the tab chrome.
 
 Panel ids are ASCII slugs; titles are free text but also sanitized to ASCII so
 ``QSettings`` keys and object names stay portable.
@@ -31,7 +38,7 @@ Panel ids are ASCII slugs; titles are free text but also sanitized to ASCII so
 from __future__ import annotations
 
 import re
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from PySide6.QtCore import QByteArray, QEvent, QObject, QSettings, Qt, QTimer, Signal
 from PySide6.QtWidgets import QDockWidget, QMainWindow, QScrollArea, QWidget
@@ -167,6 +174,30 @@ MIN_COLUMN_W = 360
 #: Default width ratio of the 3D Viewport to the Hierarchy Outliner panel column.
 VIEWPORT_RATIO = 1.7
 
+#: Least room the 3D Viewport keeps, whatever the panels beside it demand.  It exists because
+#: :meth:`_apply_content_floor` made the panels expensive: measured on this tree with all four
+#: panels mounted in a 1280 px window, the Advanced Render column asks 650 (614 px of rows + a
+#: 12 px bar + 24 px of tab), and the frame was handed whatever the column left -- ``tabs`` 629,
+#: ``grid`` 291, ``split_h`` **93**.  A 93 px canvas cannot show a tree: the status readout card
+#: alone is 126 px wide plus its 6 px margin, the frame-time card wants ~208 px over a live frame
+#: and the placeholder label 102, so 224 px is where the frame's own overlays start clipping.
+#:
+#: 360 is the number the shipped window allows.  :meth:`_fit_shares` asks the frame for
+#: ``VIEWPORT_RATIO * MIN_COLUMN_W`` = 612, but an ask is not a floor: a floor is written into
+#: ``minimumWidth`` and therefore into the *window's* minimum, and the three-tab split chain
+#: measured 819 px of panel floors plus handle (outliner 425, materials 393 offscreen, 274 + 337
+#: with real fonts).  A 512 px floor inflated the default 1280 window to 1331 and a 612 px floor
+#: to 1431 -- both refused by ``test_three_tabs_do_not_inflate_the_window``, whose whole point is
+#: that a split layout must not grow the window on load -- so the ceiling is 461 px at the shipped
+#: default size.  Inside [224, 461], 360 is chosen because it is :data:`MIN_COLUMN_W`: the shell
+#: refuses to hand a panel column less than that, so the frame is given no less than it gives a
+#: panel.  A dock is never promised less than it is denied.
+#:
+#: Four panels in one chain still cannot be honoured at 1280 -- 360 + 425 + 393 + 740 = 1918 px of
+#: minimum -- and Qt answers that by growing the window rather than by starving the frame, which is
+#: the outcome :meth:`balance_note` reports instead of a panel quietly losing its right-hand column.
+MIN_VIEWPORT_W = MIN_COLUMN_W
+
 #: How long :meth:`DockManager._balance` waits for its backstop pass, and how long
 #: :meth:`DockManager.eventFilter` waits at the end of a resize before it re-asks the shares.  An
 #: ask issued against a window whose geometry is not live yet (hidden, mid show, mid restore) has
@@ -184,6 +215,17 @@ BALANCE_SLACK_PX = 3
 BALANCE_PASSES = 4
 
 _SLUG_RE = re.compile(r"[^A-Za-z0-9_]+")
+
+#: Dynamic property name holding the minimum width a widget had before this manager wrote a floor
+#: over it.  It travels on the widget on purpose: the record then dies with the widget, a rebuilt
+#: panel cannot inherit the previous panel's figure, and a manager that outlives its window holds
+#: nothing.  See :meth:`DockManager._floor_base`.
+_FLOOR_BASE = "atvFloorBase"
+
+
+def _panel_kind(tab_id: Any) -> str:
+    """The kind prefix of a panel id -- ``viewport`` for ``viewport:1``."""
+    return str(tab_id or "").split(":", 1)[0]
 
 
 def ascii_slug(text: str, fallback: str = "panel") -> str:
@@ -266,6 +308,15 @@ class DockManager(QObject):
     tab_raised = Signal(str)
     order_changed = Signal()
     layout_mode_changed = Signal(str)
+    #: Fires the moment :meth:`balance_note` goes from empty to non-empty, with the line that
+    #: appeared.  The note existed before this signal did and nothing read it: a refusal was
+    #: reachable from two snapshot calls and from nowhere a person looks, which is how a 93 px
+    #: viewport stayed invisible through a whole review.  Only the empty-to-non-empty edge is
+    #: emitted, so a resize that re-answers the same refusal is not a new announcement; the shell
+    #: owns what the disclosure costs (a status bar line, :meth:`atreeviewer.ui.main_window
+    #: .MainWindow._on_balance_note`).
+    balance_note_changed = Signal(str)
+
 
     def __init__(self, main_window: QMainWindow,
                  settings: Optional[QSettings] = None) -> None:
@@ -306,6 +357,13 @@ class DockManager(QObject):
         #: settles somewhere else is the silent fallback ruling 10.71 forbids, so the refusal is
         #: kept where a caller can read it (:meth:`balance_note`).
         self._balance_notes: Dict[str, str] = {}
+        #: The last line handed to :attr:`balance_note_changed`.  The signal carries an edge rather
+        #: than a value, so this is what keeps a re-asked refusal from being announced twice.
+        self._balance_note_sent = ""
+        #: Whether a replay is running right now.  A pass moves docks, moving docks sends the
+        #: panels' own ``Resize`` events, and this filter is one of the things those events arm.
+        self._rebalancing = False
+
         #: Why the arrangement on screen is not the one the archive described; "" when it is.
         #: A rebuild that goes unreported is a silent fallback, which ruling 10.71 forbids.
         self._restore_note = ""
@@ -411,13 +469,16 @@ class DockManager(QObject):
             existing.set_title_text(title)
             if existing.widget() is not content:
                 existing.setWidget(content)
-                self._apply_content_floor(existing)
+                self._apply_floors(existing)
             if select:
                 self.raise_tab(tab_id)
             return tab_id
 
         panel = TabPanel(tab_id, title, content, self._window)
         panel.closed.connect(self._handle_panel_closed)
+        # A dock that changes size on its own has just changed the ask every group it sits in was
+        # fitted to, so it gets the same debounced settle the window has (:meth:`eventFilter`).
+        panel.installEventFilter(self)
         # Deliberately NOT tracking visibilityChanged here: tabifying and raising
         # a panel hide its group siblings, so that signal cannot tell a user hide
         # apart from ordinary tab churn.  _hidden is maintained only by the
@@ -444,7 +505,7 @@ class DockManager(QObject):
         # The new widget is the one that knows how wide its rows are, and the arrangement was
         # balanced against the old panel's floor.  Rebuilding the dock's minimum here is what
         # keeps a content swap from re-opening the silent clip :meth:`_apply_content_floor` closes.
-        self._apply_content_floor(panel)
+        self._apply_floors(panel)
         return True
 
     def close_tab(self, tab_id: str) -> bool:
@@ -459,6 +520,14 @@ class DockManager(QObject):
         if tab_id in self._requested:
             self._requested.remove(tab_id)
         self._areas.pop(tab_id, None)
+        # The dock is leaving the arrangement, so its refusal and its recorded author's minimum go
+        # with it: a note keyed to a panel that is no longer on screen describes nothing.
+        try:
+            panel.removeEventFilter(self)
+        except Exception:  # pragma: no cover - deleted dock
+            pass
+        self._balance_notes = {key: note for key, note in self._balance_notes.items()
+                              if tab_id not in str(key).split("|", 1)[0].split(",")}
         # Released *before* the unmount, while the content widget is still alive.
         # CONTRACT.md section 9.2: a rendercanvas whose Qt widget is deleted while a
         # renderer still holds its texture aborts the process (exit 139), and that
@@ -640,6 +709,7 @@ class DockManager(QObject):
         # And so are the refusals: a note about a split this rebuild is replacing is a report about
         # an arrangement that is no longer on screen.
         self._balance_notes = {}
+        self._publish_balance_note()
         if panels:
             # Detach first: tabify/split state is sticky, and re-adding in the
             # requested order is the only reliable way to switch modes.
@@ -648,7 +718,7 @@ class DockManager(QObject):
                 # Before the dock goes back into an arrangement that will be asked to hold it:
                 # a panel that scrolls asks for less room than its rows need, and the shares are
                 # fitted to that number (:meth:`_apply_content_floor`).
-                self._apply_content_floor(panel)
+                self._apply_floors(panel)
             # Arrange each dock area on its own so a panel the user dragged to
             # the right/top/bottom edge keeps that edge.
             groups: Dict[Qt.DockWidgetArea, List[TabPanel]] = {}
@@ -808,22 +878,27 @@ class DockManager(QObject):
         side is cut off" -- is not the ratio.  :meth:`_frame_shares` already asks for
         :data:`MIN_COLUMN_W`, and the dock obeys nothing but its own minimum.  A
         ``QScrollArea`` answers ``minimumSizeHint`` with its *own* chrome and never with what it
-        holds: measured on the Advanced Render panel, the body asks 575 px and the area reports 54,
-        so the tab reported 78 and the dock reported 80 next to an outliner that says 392 and a
-        material editor that says 291.  ``setWidgetResizable(True)`` then *forces* that 575 px body
-        into whatever width the area was handed, and with the horizontal bar switched off there is
-        no bar to appear when it does not fit.  At the window's own default 1280 px the dock is 472
-        wide, the viewport 436, the body 575: 139 px of every row -- the reset mark at the right
-        edge of each one -- painted past the panel's edge with nothing to recover it.  Take the
-        window to 700 px and the same dock lands at 99.
+        holds: measured on the Advanced Render panel on this tree, the body asks 614 px, the area
+        answers 24 through :meth:`minimumSizeHint` (and 24 again with a floor written, which is
+        the whole reason the defect was invisible to every reader of that number), while the
+        property that actually moves is :meth:`minimumWidth`: 54 unread, 626 floored, and the dock
+        on top of it 650 -- beside an outliner that says 274 and a material editor that says 337.
+        ``setWidgetResizable(True)`` then *forces* that 614 px body into whatever width the area
+        was handed, and with the horizontal bar switched off there is no bar to appear when it does
+        not fit: 50 of 50 rows lost their reset mark past the panel's edge.
 
         The outliner and the material editor do not have this problem, and the way they avoid it is
         the idiom this copies rather than a new one: their rows are laid out inside the tab, so the
         demand reaches the dock as an honest minimum and the tab shrinks instead of clipping
         (:class:`atreeviewer.ui.material_editor._RowLabel` fixes its width and elides, and its
-        ``_PathLabel`` asks for :data:`QSizePolicy.Ignored`).  A panel that hides its demand behind
-        a scroll area simply has not had that number written down yet, so it is read off the widget
-        here -- never hardcoded, and never larger than the panel itself says it needs.
+        ``_PathLabel`` asks for :data:`QSizePolicy.Ignored`).  The Advanced Render panel now states
+        its own figure the same way
+        (:meth:`atreeviewer.ui.advanced_render.AdvancedRenderTab.row_floor_width`), which is what
+        makes the panel honest to a container that is not this class -- a dialog, a splitter, the
+        capture harness.  This write is the belt for the panels that do not, and for the chrome a
+        panel cannot know about from the inside: where a panel has already written its own floor, the
+        recorded :meth:`_floor_base` *is* that figure, ``max`` keeps it, and this pass changes nothing.
+        Nothing here is hardcoded, and nothing here is larger than the panel itself says it needs.
 
         Set on the scroll area rather than on the dock: the area's frame, the room its vertical bar
         takes, and the tab's own margins then add up inside Qt's layout instead of being guessed
@@ -832,17 +907,28 @@ class DockManager(QObject):
         stays off, because a sideways bar under a 440 px parameter column is the same failure with
         a handle on it.
 
-        Only the combination that hides a demand is answered.  An area allowed to show a horizontal
-        bar already fails loudly -- the bar *is* the report -- and one that is not resizable sizes
-        itself to its content, so neither needs a floor written for it.
+        Only the combination that hides a demand is answered, and the answer is *withdrawn* when
+        the combination breaks.  An area allowed to show a horizontal bar already fails loudly --
+        the bar *is* the report -- and one that is not resizable sizes itself to its content, so
+        neither needs a floor written for it; both branches now hand the room back through
+        :meth:`_release_floor` instead of leaving the last written figure standing.  That matters
+        because this write lands on ``minimumWidth``, which is a number a panel author is entitled
+        to set deliberately: an area pinned to 300 px to keep a heading on one line would have that
+        intention overwritten by the first pass, and would keep the *floor's* figure after the floor
+        stopped applying.  Two things follow.  The write takes the larger of the row demand and
+        :meth:`_floor_base`, so an author's wider pin is never shaved here, and the withdrawal
+        restores that recorded figure rather than zero, so the author's number survives the whole
+        episode instead of only the part the manager did not touch.
 
         The floor is a real one, so it costs room somewhere, and that is the point: measured on this
         tree with all four panels mounted, the shipped ``tabs`` arrangement takes the frame from 806
-        px to 665 px at a 1280 px window and never clips, and a window dragged under 691 px stops
-        moving rather than drawing the panel narrower.  ``split_h`` puts all four floors in one
-        chain, so the window's own minimum rises to their sum (1422 px here) and Qt answers a
-        ``resize(1280)`` by keeping the chain whole.  Both of those are the arrangement saying out
-        loud what the panel used to swallow in silence.
+        px to 629 px at a 1280 px window and never clips, and a window dragged under the sum of the
+        floors stops moving rather than drawing the panel narrower.  ``split_h`` puts all four floors
+        in one chain, so the window's own minimum rises to their sum and Qt answers a
+        ``resize(1280)`` by keeping the chain whole -- which is where :data:`MIN_VIEWPORT_W` earns
+        its keep, because the chain it keeps whole now includes a frame that can be looked at.  Both
+        of those are the arrangement saying out loud what the panel used to swallow in silence;
+        :meth:`balance_note` is where it is said, and CONTRACT.md 10.116 is the ruling.
         """
         widest = 0
         try:
@@ -852,10 +938,13 @@ class DockManager(QObject):
             return 0
         for scroll in scrolls:
             try:
+                base = self._floor_base(scroll)
                 inner = scroll.widget()
                 if inner is None or not scroll.widgetResizable():
+                    self._release_floor(scroll, base)
                     continue
                 if scroll.horizontalScrollBarPolicy() != Qt.ScrollBarAlwaysOff:
+                    self._release_floor(scroll, base)
                     continue
                 need = int(inner.minimumSizeHint().width()) + 2 * int(scroll.frameWidth())
                 if scroll.verticalScrollBarPolicy() != Qt.ScrollBarAlwaysOff:
@@ -865,13 +954,95 @@ class DockManager(QObject):
                     need += max(0, int(scroll.verticalScrollBar().sizeHint().width()))
                 # Written every pass, not widened: a panel whose rows were re-laid-out to fit
                 # narrower must hand the room back, or the stale floor starves the viewport forever.
+                # Writing is only half of handing it back -- the branches above are the other half,
+                # and both need an event route to run on, which is why :meth:`eventFilter` arms the
+                # settle on a panel's own resize and not only on the window's.
+                need = max(need, base)
                 scroll.setMinimumWidth(need)
                 widest = max(widest, need)
             except Exception:  # pragma: no cover - deleted scroll area or odd widget
                 continue
         return widest
 
-    def _group_members(self, panel: TabPanel) -> List[TabPanel]:
+    @staticmethod
+    def _floor_base(widget: QWidget) -> int:
+        """The minimum width ``widget`` had before this manager first wrote one over it.
+
+        Read once and cached on the widget as a dynamic property, because the write in
+        :meth:`_apply_content_floor` destroys the evidence: after it, ``minimumWidth()`` answers
+        with this manager's own figure, so a second pass cannot tell a floor it wrote from a floor
+        the panel author pinned.  Caching on the widget rather than in a dict here is what keeps
+        the record honest across a panel that is rebuilt -- a new scroll area has no property and
+        records its own truth, and a dead one takes the stale figure with it.
+        """
+        try:
+            stored = widget.property(_FLOOR_BASE)
+        except Exception:  # pragma: no cover - deleted widget
+            return 0
+        if stored is not None:
+            try:
+                return int(stored)
+            except (TypeError, ValueError):  # pragma: no cover - foreign property value
+                pass
+        try:
+            base = int(widget.minimumWidth())
+        except Exception:  # pragma: no cover - deleted widget
+            return 0
+        try:
+            widget.setProperty(_FLOOR_BASE, base)
+        except Exception:  # pragma: no cover - deleted widget
+            pass
+        return base
+
+    @staticmethod
+    def _release_floor(widget: QWidget, base: int) -> None:
+        """Give back the room a floor of this manager's is no longer entitled to hold.
+
+        Restores the recorded author's minimum rather than zero, so withdrawing a floor cannot
+        itself be a change of the panel's own layout contract.
+        """
+        try:
+            if int(widget.minimumWidth()) != int(base):
+                widget.setMinimumWidth(int(base))
+        except Exception:  # pragma: no cover - deleted widget
+            return
+
+    def _apply_frame_floor(self, panel: TabPanel) -> int:
+        """Pin the 3D viewport dock to :data:`MIN_VIEWPORT_W` and return that floor.
+
+        Returns ``0`` for a dock that is not the frame, so a caller can run it across the whole
+        panel set without asking which one owns the canvas.
+
+        :data:`MIN_COLUMN_W` has always been arithmetic on the *ask* -- the comment beside it says
+        so -- and that is exactly why a panel whose rows now demand 650 px can take the frame to
+        93: the ask is fitted to the floors, and the frame's floor was its own chrome.  Writing
+        the floor on the dock is what makes it a fact the arrangement has to reckon with, on the
+        same footing as the scroll area's :meth:`_apply_content_floor`.  ``max`` against the
+        recorded base keeps a wider minimum somebody set on purpose from being shaved down here.
+        """
+        if _panel_kind(panel.tab_id) != "viewport":
+            return 0
+        try:
+            base = self._floor_base(panel)
+            need = max(int(base), int(MIN_VIEWPORT_W))
+            if int(panel.minimumWidth()) != need:
+                panel.setMinimumWidth(need)
+            return need
+        except Exception:  # pragma: no cover - deleted dock
+            return 0
+
+    def _apply_floors(self, panel: TabPanel) -> int:
+        """Write every minimum this dock is entitled to be measured against, and return the rows'.
+
+        One entry point on purpose: a route that refreshed the scrolling demand but not the frame
+        floor is how a panel's rows end up outranking the picture they are beside.
+        """
+        demand = self._apply_content_floor(panel)
+        self._apply_frame_floor(panel)
+        return demand
+
+    def _group_members(self, panel: TabPanel,
+                       orientation: Optional[Qt.Orientation] = None) -> List[TabPanel]:
         """Every dock that shares this one's slot, the panel itself included.
 
         A tabbed group is one rectangle holding several panels, so the room it must keep is what
@@ -880,16 +1051,35 @@ class DockManager(QObject):
         layout will not keep, and :meth:`_apply_balance` spends all of :data:`BALANCE_PASSES` chasing
         a number the group can never take.  A panel the user put away is not in the slot any more and
         does not hold its width hostage, and a floating one has its own window.
+
+        Tabification is only one of the two ways a dock shares a slot, and reading only that one
+        under-asked the arrangement.  A *chain* sibling -- one stacked in the same column, or in the
+        same row -- is not tabified and was invisible here, which is what made a measured
+        ``split_v`` ask ``[854, 501]`` of a column that really holds 650 px of Advanced Render rows:
+        the note then printed the unnamed ``650`` of ``the layout answers [705, 650] px`` because the
+        code that asked had never seen the dock that demanded it.  So when the caller says which
+        axis is being divided, this walks the panel set for the docks whose *span across that axis*
+        is the panel's own -- same left edge and same width for a width split, same top edge and
+        same height for a height split -- and counts them.  Geometry is what makes a dock a chain
+        sibling; Qt offers no door that names the chain a dock sits in, and a dock that shares the
+        span the split is being asked to divide shares the room it costs.
+
+        ``orientation=None`` keeps the older, narrower reading for any caller that has not decided
+        an axis yet.
         """
         members = [panel]
         try:
             siblings = list(self._window.tabifiedDockWidgets(panel) or [])
         except Exception:  # pragma: no cover - no such door on this Qt
             return members
+        if orientation is not None:
+            siblings = siblings + self._span_partners(panel, orientation)
         for sibling in siblings:
             if sibling is panel or not isinstance(sibling, TabPanel):
                 continue
             if not self._alive(sibling):
+                continue
+            if any(one is sibling for one in members):
                 continue
             try:
                 if sibling.tab_id in self._hidden or sibling.isFloating():
@@ -899,54 +1089,127 @@ class DockManager(QObject):
             members.append(sibling)
         return members
 
-    def _extent_floor(self, panel: TabPanel, orientation: Qt.Orientation) -> int:
-        """The least room this dock accepts, which is the clamp Qt actually honours.
+    def _span_partners(self, panel: TabPanel,
+                       orientation: Qt.Orientation) -> List[TabPanel]:
+        """The chained docks that occupy the same column (or row) as ``panel``.
 
-        :data:`MIN_COLUMN_W` is the product's floor for a panel column; the dock's own minimum is
-        the binding one when it asks for more -- the outliner's toolbar will not fold below 436 px
-        on this machine -- and an ask under it is a promise the arrangement cannot keep.  The
-        minimum read here is the group's, not just the head dock's (:meth:`_group_members`), and a
-        panel that hides its demand behind a scroll area has that minimum written down for it by
-        :meth:`_apply_content_floor`, which runs on every arrangement rebuild.
+        Compared on the span the ask is about, so a dock still being laid out -- zero width, zero
+        height -- joins nothing, and a background tab holding a stale rectangle from before it was
+        tabified joins nothing either unless it still sits where the panel does.
+        """
+        out: List[TabPanel] = []
+        try:
+            own = panel.geometry()
+        except Exception:  # pragma: no cover - deleted dock
+            return out
+        if orientation == Qt.Horizontal:
+            if int(own.width()) <= 1:
+                return out
+            span = (int(own.x()), int(own.width()))
+            edge = lambda rect: (int(rect.x()), int(rect.width()))  # noqa: E731
+        else:
+            if int(own.height()) <= 1:
+                return out
+            span = (int(own.y()), int(own.height()))
+            edge = lambda rect: (int(rect.y()), int(rect.height()))  # noqa: E731
+        for other in self.panels():
+            if other is panel or not self._alive(other):
+                continue
+            try:
+                if other is not panel and edge(other.geometry()) == span:
+                    out.append(other)
+            except Exception:  # pragma: no cover - deleted dock
+                continue
+        return out
+
+    def _extent_floor(self, panel: TabPanel, orientation: Qt.Orientation) -> int:
+        """The least room this dock accepts, which is the clamp Qt actually honours."""
+        return self._extent_floor_owner(panel, orientation)[0]
+
+    def _extent_floor_owner(self, panel: TabPanel,
+                            orientation: Qt.Orientation) -> Tuple[int, str]:
+        """``(floor, tab_id)``: the group's least room and the member that demands it.
+
+        The second half exists because a group's floor is a maximum over its members, and the member
+        that sets it is usually not the one the note is written against.  In ``tabs`` the ARP column's
+        head is the outliner while the 650 px belongs to the Advanced Render rows behind it, and a
+        note that says ``'hierarchy:1' must keep 650 px for what it holds`` sends a reader to fix the
+        wrong panel.  The name is only ever used for attribution inside one line; the number is the
+        same one :meth:`_extent_floor` has always returned.
+
+        :data:`MIN_COLUMN_W` is the product's floor for a panel column and stays arithmetic on the
+        ask; the dock's own minimum is the binding one when it asks for more -- the outliner's
+        toolbar folds no further than 274 px on this machine, while the Advanced Render rows push
+        their column to 650 -- and an ask under it is a promise the arrangement cannot keep.  The
+        minimum read here is the group's, not just the head dock's, and the group now includes the
+        chain siblings that share the column (:meth:`_group_members`).  A panel that hides its
+        demand behind a scroll area has that minimum written down for it by
+        :meth:`_apply_content_floor`, and the frame has :data:`MIN_VIEWPORT_W` written into its own
+        dock by :meth:`_apply_frame_floor`, both of which run on every arrangement rebuild.
         """
         widest = 1
-        for member in self._group_members(panel):
+        owner = panel.tab_id
+        for member in self._group_members(panel, orientation):
             try:
                 hint = member.minimumSizeHint()
                 if orientation == Qt.Horizontal:
-                    widest = max(widest, int(member.minimumWidth()), int(hint.width()))
+                    room = max(int(member.minimumWidth()), int(hint.width()))
                 else:
-                    widest = max(widest, int(member.minimumHeight()), int(hint.height()))
+                    room = max(int(member.minimumHeight()), int(hint.height()))
             except Exception:  # pragma: no cover - deleted dock
                 continue
-        return widest
+            if room > widest:
+                widest = room
+                owner = member.tab_id
+        return widest, owner
 
     def _fit_shares(self, wanted: Sequence[int], floors: Sequence[int], side: int) -> List[int]:
         """Raise each share to its dock's floor and take the surplus back off the flexible ones.
 
         A share list that sums past ``side`` asks for room the group does not have, and Qt answers
         that by shrinking every member, so the read back can never match the ask and every pass
-        re-asks the same impossible thing.  Trimming the surplus from the members that are above
-        their own floor -- in order, so a dock already at its minimum is simply skipped -- is the
-        move that leaves a geometry the next read back can agree with.
+        re-asks the same impossible thing.  Trimming the surplus off the members that are above
+        their own floor is the move that leaves a geometry the next read back can agree with.
+
+        *Which* of them pays is a product decision, and it used to be made by the loop counter:
+        walking ``range(len(shares))`` handed the whole bill to the first member with slack, and
+        the 3D viewport is that member in every arrangement this class builds, so a panel asking
+        for 650 px of rows took the frame to its own chrome minimum of 93 px.  The donor is now
+        whoever has the most room above their own floor, which is the member that can least claim
+        the money was promised elsewhere; an exact tie goes to the *later* index for the same
+        reason -- index 0 is the frame.  What is left over when every member sits on its floor is
+        a split the group cannot be given at all, and that is what :meth:`_refusal_note` is asked
+        to say rather than this function silently rounding into.
         """
         shares = [max(int(one), int(floor)) for one, floor in zip(wanted, floors)]
+        floors = [int(one) for one in floors]
         surplus = sum(shares) - int(side)
-        for index in range(len(shares)):
-            if surplus <= 0:
+        while surplus > 0:
+            donor = -1
+            room = 0
+            for index in range(len(shares)):
+                slack = shares[index] - floors[index]
+                # ``>=`` so an exact tie goes to the later member, and the frame never donates a
+                # tie it did not lose on the numbers.
+                if slack >= room and slack > 0:
+                    donor = index
+                    room = slack
+            if donor < 0:
                 break
-            room = shares[index] - int(floors[index])
-            if room <= 0:
-                continue
             take = min(room, surplus)
-            shares[index] -= take
+            shares[donor] -= take
             surplus -= take
         return [max(1, one) for one in shares]
 
-    def _wanted_shares(self, panels: List[TabPanel], side: int,
-                       orientation: Qt.Orientation,
-                       sizes: Optional[Callable]) -> List[int]:
-        """The shares to ask for: the arrangement's answer, fitted to what the docks accept."""
+    def _asked_shares(self, panels: List[TabPanel], side: int,
+                      orientation: Qt.Orientation,
+                      sizes: Optional[Callable]) -> List[int]:
+        """What the arrangement itself wants, before any dock's floor has been consulted.
+
+        Kept apart from :meth:`_wanted_shares` because the gap between the two *is* the disclosure:
+        a split fitted to a floor is a different split from the one the mode promised, and comparing
+        a read back against the fitted figure alone can only ever agree with itself.
+        """
         wanted: List[int] = []
         if callable(sizes):
             asked = sizes(list(panels), side)
@@ -955,9 +1218,16 @@ class DockManager(QObject):
             # No opinion from the caller, or one that does not cover the group: divide the room
             # the group has, which is the only number that can be honoured.
             wanted = [int(side / len(panels))] * len(panels)
-        return self._fit_shares(wanted,
-                                [self._extent_floor(panel, orientation) for panel in panels],
-                                side)
+        return wanted
+
+    def _wanted_shares(self, panels: List[TabPanel], side: int,
+                       orientation: Qt.Orientation,
+                       sizes: Optional[Callable]) -> List[int]:
+        """The shares to ask for: the arrangement's answer, fitted to what the docks accept."""
+        return self._fit_shares(
+            self._asked_shares(panels, side, orientation, sizes),
+            [self._extent_floor(panel, orientation) for panel in panels],
+            side)
 
     def _apply_balance(self, panels: List[TabPanel], orientation: Qt.Orientation,
                        sizes: Optional[Callable] = None) -> bool:
@@ -980,33 +1250,71 @@ class DockManager(QObject):
             return False
         key = self._group_key(live, orientation)
         previous: Optional[List[int]] = None
+        raw: List[int] = []
         asked: List[int] = []
         got: List[int] = []
         floors: List[int] = []
+        owners: List[str] = []
         side = 0
         for _ in range(BALANCE_PASSES):
             self._activate_layout()
             side = self._group_side(live, orientation)
             try:
-                floors = [self._extent_floor(panel, orientation) for panel in live]
-                asked = self._wanted_shares(live, side, orientation, sizes)
-                self._window.resizeDocks(live, asked, orientation)
-                self._activate_layout()
-                if not self._window_alive():
-                    return False
-                got = self._extents(live, orientation)
-            except Exception:  # pragma: no cover - deleted dock or odd signature
+                detailed = [self._extent_floor_owner(panel, orientation) for panel in live]
+                floors = [one[0] for one in detailed]
+                # ...and who asked for it, so the note can blame the rows rather than whichever dock
+                # happens to sit at the front of the group (:meth:`_extent_floor_owner`).
+                owners = [one[1] for one in detailed]
+                # The *unfitted* ask is kept next to the fitted one because the comparison this
+                # function used to make -- read back against the ask -- was made against a figure
+                # this same function had just raised to the floors.  It can only ever agree, which
+                # is why the two most-used modes landed starved and silent.
+                raw = self._asked_shares(live, side, orientation, sizes)
+                asked = self._fit_shares(raw, floors, side)
+                before = self._extents(live, orientation)
+                if self._agrees(before, asked):
+                    # The geometry on screen is already the ask, so this call is a report and not a
+                    # nudge: returning here keeps a resize-triggered replay from handing ``resizeDocks``
+                    # a split it already has.  That is not a saving of one Qt call, it is the removal
+                    # of a side effect -- a redundant ``resizeDocks`` re-delivers resize events down
+                    # the dock widgets, and the viewport arms and presents a frame for each of them,
+                    # which is exactly the "one ask, one presented frame" accounting of ruling 10.34.
+                    got = before
+                else:
+                    self._window.resizeDocks(live, asked, orientation)
+                    self._activate_layout()
+                    if not self._window_alive():
+                        return False
+                    got = self._extents(live, orientation)
+            except Exception as exc:
+                # A pass that threw and returned ``False`` is a refusal nobody can read: the note
+                # kept holding whatever an earlier group wrote.  Say what broke, and name the docks.
+                self._balance_notes[key] = "{0} could not be asked for a split: {1}".format(
+                    ", ".join("'{0}'".format(one.tab_id) for one in live), exc)
+                self._publish_balance_note()
                 return False
-            if len(got) == len(asked) and all(abs(one - ask) <= BALANCE_SLACK_PX
-                                              for one, ask in zip(got, asked)):
-                self._balance_notes.pop(key, None)
+            if self._agrees(got, asked):
+                note = self._refusal_note(live, orientation, raw, asked, got, floors, side,
+                                          landed=True, owners=owners)
+                if note:
+                    self._balance_notes[key] = note
+                else:
+                    self._balance_notes.pop(key, None)
+                self._publish_balance_note()
                 return True
             if got == previous:
                 break
             previous = got
         self._balance_notes[key] = self._refusal_note(
-            live, orientation, asked, got, floors, side)
+            live, orientation, raw, asked, got, floors, side, owners=owners)
+        self._publish_balance_note()
         return False
+
+    @staticmethod
+    def _agrees(got: Sequence[int], asked: Sequence[int]) -> bool:
+        """Whether the geometry already on screen is the ask, within :data:`BALANCE_SLACK_PX`."""
+        return (len(got) == len(asked)
+                and all(abs(one - ask) <= BALANCE_SLACK_PX for one, ask in zip(got, asked)))
 
     @staticmethod
     def _group_key(panels: Sequence[TabPanel], orientation: Qt.Orientation) -> str:
@@ -1016,33 +1324,122 @@ class DockManager(QObject):
 
     @staticmethod
     def _refusal_note(panels: Sequence[TabPanel], orientation: Qt.Orientation,
-                      asked: Sequence[int], got: Sequence[int],
-                      floors: Sequence[int], side: int) -> str:
-        """One line naming the split that could not be had, and the room that outranked it."""
+                      raw: Sequence[int], asked: Sequence[int], got: Sequence[int],
+                      floors: Sequence[int], side: int, landed: bool = False,
+                      owners: Optional[Sequence[str]] = None) -> str:
+        """One line naming the split that could not be had, the dock that took the room, and whom
+        it took it from -- with the axis spelled out in every clause.
+
+        Empty only when the group landed the split the arrangement actually asked for, which is the
+        case that needs no disclosure.  Everything else is a substitution, and 10.71 asks that a
+        substitution a caller cannot read not be one.
+
+        ``owners`` is the tab id of the member whose content sets each group's floor, position for
+        position with ``panels``.  A tabbed group is measured as one rectangle, so the head dock is
+        usually *not* the one whose rows cost the room, and a note that says "the outliner must keep
+        650 px for what it holds" while the Advanced Render rows are what need it sends the reader to
+        the wrong panel.  Where the two differ the clause names both, because the head is still the
+        dock that is standing in the split.
+        """
         names = ", ".join("'{0}'".format(panel.tab_id) for panel in panels)
         axis = "width" if orientation == Qt.Horizontal else "height"
-        tail = ""
-        if floors and sum(floors) > side:
-            binding = max(range(len(floors)), key=lambda index: floors[index])
-            tail = ("; the {0} px of {1} this group holds is less than the {2} px its docks must "
-                    "keep, {3} px of it asked for by '{4}' for its own rows".format(
-                        side, axis, sum(floors), floors[binding], panels[binding].tab_id))
-        elif got:
-            tail = "; the layout answers {0} px, so this arrangement is at the limit of what the " \
-                   "docks will move to".format(list(got))
-        return "{0} could not be split into {1} px{2}".format(names, list(asked), tail)
+        span = min(len(panels), len(asked))
+        raw = [int(one) for one in (list(raw) + [0] * span)[:span]]
+        asked = [int(one) for one in asked][:span]
+        floors = [int(one) for one in (list(floors) + [0] * span)[:span]]
+        owners = list(owners or []) + [panels[index].tab_id for index in range(span)]
+        got = [int(one) for one in got]
+
+        def blamed(index: int) -> str:
+            """The clause's subject: the dock in the split, plus the member that needs the room."""
+            head = panels[index].tab_id
+            owner = owners[index] if index < len(owners) else head
+            if owner and owner != head:
+                return "'{0}' (the rows of '{1}')".format(head, owner)
+            return "'{0}'".format(head)
+        takers = [(index, floors[index] - raw[index])
+                  for index in range(span) if floors[index] > raw[index]]
+        donors = [(index, raw[index] - asked[index])
+                  for index in range(span) if raw[index] - asked[index] > 0]
+        short = sum(floors) - int(side) if any(floors) else 0
+        if landed and not takers and not donors and short <= 0:
+            return ""
+        if landed:
+            lead = "{0} holds {1} px of {2} instead of the {3} this arrangement asked for".format(
+                names, asked, axis, raw)
+        else:
+            lead = "{0} could not be split into {1} px of {2}".format(names, asked, axis)
+        parts: List[str] = []
+        if short > 0:
+            binding = max(range(span), key=lambda index: (floors[index], index))
+            parts.append("the {0} px of {1} the group holds is {2} px short of the {3} px its "
+                         "docks refuse to give up, {4} px of that asked for by {5} for the "
+                         "content it holds".format(
+                             side, axis, short, sum(floors), floors[binding], blamed(binding)))
+        for index, taken in takers:
+            parts.append("{0} must keep {1} px of {2} for what it holds, {3} px more than the "
+                         "arrangement offered it".format(
+                             blamed(index), floors[index], axis, taken))
+        for index, given in donors:
+            parts.append("{0} px of {1} was taken from '{2}': {3} -> {4}".format(
+                given, axis, panels[index].tab_id, raw[index], asked[index]))
+        if not landed:
+            if not got:
+                parts.append("the layout answered nothing at all for this {0}".format(axis))
+            else:
+                pinned = ["'{0}'".format(panels[index].tab_id)
+                          for index in range(min(span, len(got)))
+                          if got[index] <= floors[index] + BALANCE_SLACK_PX]
+                said = ("; the layout answers {0} px of {1}".format(got, axis))
+                if pinned:
+                    said += ("; {0} {1} sitting on that minimum, so this arrangement is at the "
+                             "limit of what the docks will move to".format(
+                                 " and ".join(pinned),
+                                 "is" if len(pinned) == 1 else "are"))
+                else:
+                    said += ("; no dock here is at its minimum, so the split this group was asked "
+                             "to divide is not the geometry the layout is using")
+                parts.append(said.lstrip("; "))
+        return "; ".join([lead] + parts)
 
     def balance_note(self) -> str:
         """Why the splits on screen are not the splits this arrangement asked for, or ``""``.
 
-        The companion of :meth:`restore_note`, and read the same way.  :meth:`_apply_balance` gives
-        up after :data:`BALANCE_PASSES` when a dock's own minimum outranks the share the ratio
-        offered it -- which is the honest outcome, since the alternative is the panel being drawn
-        narrower than its rows.  It is still a substitution, and 10.71 asks that a substitution a
-        caller cannot read not be one.  Empty whenever every group landed its ask, so a healthy
-        window reports nothing.
+        The companion of :meth:`restore_note`, and read the same way.  Two different things make
+        this non-empty, and both are substitutions the caller is entitled to know about:
+        :meth:`_apply_balance` giving up after :data:`BALANCE_PASSES` because a dock's own minimum
+        outranks the share the ratio offered it, and -- the case that used to be silent -- a split
+        that *did* land, but landed on the floor-fitted ask rather than on the ask the mode made.
+        The second one is what the Advanced Render panel does to the frame at the default window:
+        the ratio promises 806 px and the rows take 177 of them, and the read back agrees with an
+        ask that had already been cut, so the only way to see it is this note.  Empty whenever every
+        group landed the split it asked for, so a healthy window reports nothing.
+
+        Read it through :meth:`atreeviewer.ui.main_window.MainWindow.snapshot`, or watch the status
+        bar: the window says the line out loud the moment one appears
+        (:attr:`DockManager.balance_note_changed` is the door), because a note nobody can reach is a
+        fact about a layout rather than a report.  The alternative it replaces -- drawing the panel
+        narrower than its rows -- is the defect CONTRACT.md 10.116 was written for.
         """
         return "; ".join(self._balance_notes[key] for key in sorted(self._balance_notes))
+
+    def _publish_balance_note(self) -> None:
+        """Emit :attr:`balance_note_changed` on the empty-to-non-empty edge of :meth:`balance_note`.
+
+        Cheap and idempotent, which is why every site that can change a note calls it instead of
+        trying to remember which branch it is in: comparing the joined line is one string test, and
+        a note that went back to empty only clears the remembered text so the *next* refusal is
+        still an announcement.
+        """
+        note = self.balance_note()
+        if note and not self._balance_note_sent:
+            self._balance_note_sent = note
+            try:
+                self.balance_note_changed.emit(note)
+            except Exception:  # pragma: no cover - shell disconnected mid-teardown
+                return
+        elif not note:
+            self._balance_note_sent = ""
 
     def _balance(self, panels: List[TabPanel], orientation: Qt.Orientation,
                  sizes: Optional[Callable] = None) -> None:
@@ -1088,13 +1485,26 @@ class DockManager(QObject):
         redistributes a resized pair by itself and sometimes lands on the ratio, the replay then has
         nothing to move, and the store is left holding the widths of a window that no longer exists.
         """
-        if not self._window_alive():
+        if not self._window_alive() or self._rebalancing:
             return False
+        self._rebalancing = True
+        try:
+            return self._replay_shares()
+        finally:
+            self._rebalancing = False
+
+    def _replay_shares(self) -> bool:
+        """The body of :meth:`_rebalance`, held apart so the re-entrancy flag can cover all of it.
+
+        Split rather than indented because every early return inside it has to clear the flag: a
+        replay that died with :attr:`_rebalancing` up would silence the panel-resize trigger for the
+        rest of the session, which is the same silent-disclosure bug 10.116 is about, in the fix.
+        """
         # The demand is re-read, not remembered: a panel whose rows were re-laid-out to fit a
         # narrower slot has to hand the room back, and this is the one pass that runs after every
         # route into that state (a resize, a raise, a show, a rebuild) rather than only before one.
         for panel in self.panels():
-            self._apply_content_floor(panel)
+            self._apply_floors(panel)
         self._balance_targets = [target for target in self._balance_targets
                                  if len(self._competing(target[0], target[1])) >= 2]
         # A group that stopped competing never reaches :meth:`_apply_balance` again, so the note it
@@ -1107,6 +1517,7 @@ class DockManager(QObject):
                 held.add(self._group_key(live, orientation))
         self._balance_notes = {key: note for key, note in self._balance_notes.items()
                                if key in held}
+        self._publish_balance_note()
         moved = False
         for panels, orientation, sizes in reversed(self._balance_targets):
             live = self._competing(panels, orientation)
@@ -1121,18 +1532,34 @@ class DockManager(QObject):
         return moved or stale
 
     def eventFilter(self, obj, event):  # noqa: N802 - Qt naming
-        """Re-ask the shares at the trailing edge of a window resize.
+        """Re-ask the shares at the trailing edge of a resize of the window *or of a panel*.
 
         Qt redistributes a resized dock pair in proportion to the widths it happens to have, so a
         window taken 1280 -> 900 -> 1280 comes back an equal split rather than the arrangement it
         was built with.  The replay is debounced by :data:`SETTLE_MS`, so dragging an edge costs
-        one re-ask rather than one per pixel, and only the host window's own resize counts.  The
-        resize also marks the archived geometry stale, which is what makes :meth:`_rebalance` write
-        the result back even when its own ask turned out to need no moving.
+        one re-ask rather than one per pixel, and only the host window's own resize marks the
+        archived geometry stale, which is what makes :meth:`_rebalance` write the result back even
+        when its own ask turned out to need no moving.
+
+        A panel's own resize is the other way the arrangement leaves the screen, and until now it
+        was not a trigger at all.  A dock can be moved without touching the window -- by hand on a
+        splitter, by :meth:`atreeviewer.ui.main_window.MainWindow.set_layout_mode` from another
+        group, by a ``resizeDocks`` a caller issues after a refusal -- and each of those left
+        :meth:`balance_note` printing the ask and the answer of the geometry that used to be there.
+        The same 40 ms trailing edge covers them, and :attr:`_rebalancing` keeps the replay from
+        feeding itself: a pass that moves a dock resends this event to every dock in the group.
+
+        This does make the arrangement outrank a hand drag more often than ruling 10.68's closing
+        paragraph assumed, and 10.116 says so: what a drag leaves behind is now a re-asked split
+        with a note that explains it, rather than a stale note about a split nobody is looking at.
         """
         try:
-            if obj is self._window and event.type() == QEvent.Resize:
+            if event.type() != QEvent.Resize:
+                return False
+            if obj is self._window:
                 self._geometry_stale = True
+                self._settle_balance.start()
+            elif isinstance(obj, TabPanel) and not self._rebalancing:
                 self._settle_balance.start()
         except Exception:  # pragma: no cover - deleted host window
             return False
@@ -1444,16 +1871,74 @@ class DockManager(QObject):
         """
         self._persist_enabled = bool(enabled)
 
+    def _raised_dock(self, panel: TabPanel) -> Optional[TabPanel]:
+        """The member of *panel*'s tab group that is on screen, or ``None``.
+
+        A tab group draws one dock at a time.  Qt parks the others at negative
+        coordinates and stops updating their geometry, so a background tab's own
+        ``width()`` describes nothing anybody can see: measured on the four-panel
+        ``tabs`` arrangement at a 1280 px window, the hidden material dock reported
+        1288 px -- wider than the window -- while the column it would occupy is 650 px.
+        ``isVisible`` does not separate them (every dock of a shown group reports
+        visible, which is why the probe reads below had to use the origin), so the
+        raised member is found the way the existing guards find it: the dock whose
+        geometry starts on the frame rather than off it.
+        """
+        if int(panel.geometry().x()) >= 0:
+            return panel
+        try:
+            kin = list(self._window.tabifiedDockWidgets(panel))
+        except Exception:
+            return None
+        for one in kin:
+            try:
+                if int(one.geometry().x()) >= 0:
+                    return one
+            except Exception:
+                continue
+        return None
+
+    def _shown_width(self, panel: TabPanel) -> Tuple[int, str]:
+        """(*width*, *state*) as drawn: what :meth:`snapshot` reports, and why.
+
+        The state is the part that keeps the number readable.  ``"shown"`` is this
+        dock's own pixels; ``"tabbed"`` means it sits in the back of a group and the
+        number is the column its group holds -- the width it would have if raised, not
+        a width it is currently drawn at; ``"hidden"`` means nothing shows it, so the
+        number is the stale own-geometry and is worth as much as any stale number;
+        ``"floating"`` is its own window.
+        """
+        try:
+            if panel.isFloating():
+                return int(panel.width()), "floating"
+        except Exception:
+            pass
+        head = self._raised_dock(panel)
+        if head is panel:
+            return int(panel.width()), "shown"
+        if head is not None:
+            return int(head.width()), "tabbed"
+        return int(panel.width()), "hidden"
+
     def snapshot(self) -> Dict[str, Any]:
         """Debug/inspection view of the current arrangement."""
+        widths: Dict[str, int] = {}
+        states: Dict[str, str] = {}
+        for panel in self.panels():
+            widths[panel.tab_id], states[panel.tab_id] = self._shown_width(panel)
         return {
             "mode": self._mode,
             "order": list(self._order),
             "titles": self.tab_titles(),
             # What each dock actually got, in the order the arrangement lists them: the widths are
             # the fact the reported defect was about, and a note alone cannot say how wide a panel
-            # ended up.
-            "widths": {panel.tab_id: int(panel.width()) for panel in self.panels()},
+            # ended up.  A dock hidden behind a tab has no width of its own -- Qt leaves it holding
+            # an off-frame rect -- so the column its group holds is reported instead and
+            # ``width_states`` says which numbers are that substitution rather than pixels on
+            # screen.  A raw ``panel.width()`` here was the trap CONTRACT.md 10.71 forbids: a
+            # number the caller cannot tell from a shown one.
+            "widths": widths,
+            "width_states": states,
             "visible": [t for t in self._order
                         if self._panels.get(t) is not None and self._panels[t].isVisible()],
             "floating": [t for t in self._order

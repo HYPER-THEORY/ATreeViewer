@@ -1208,6 +1208,9 @@ class AdvancedRenderTab(QWidget):
 
         self._build_rows()
         root.addWidget(self.scroll, 1)
+        # The rows are what make this panel wide, and they only exist from the line above, so the
+        # width floor is written here and nowhere earlier.  See :meth:`_apply_row_floor`.
+        self._apply_row_floor()
 
         # The table's defaults are the starting display only for a panel with nothing to ask.  A
         # session that answers for its own state is read at once, because a panel mounted over a
@@ -2368,6 +2371,76 @@ class AdvancedRenderTab(QWidget):
         if text:
             self.error.emit(text)
 
+    # ---------------------------------------------------------------- width floor
+    def row_floor_width(self) -> int:
+        """The least width this panel can be shown at without cutting a control off, in pixels.
+
+        The panel is a ``QScrollArea`` with its horizontal bar switched off -- the vertical bar is
+        the only one it offers -- so a row that demands more than the viewport paints into does not
+        get a bar to reach it with: it is amputated at the panel edge and nothing reports the loss.
+        Measured on this tree with the shipped sheet at DPR 1.0, the widest row of the fifty asks
+        614 px (``light.dir``) while the whole tab answers ``minimumSizeHint`` 48 px: a scroll area
+        reports its own chrome and never what it holds, so the demand is invisible to everything that
+        asks the panel how wide it must be -- a dock, a splitter, ``tools/arp_ui_shot.py``.  That
+        silence is the reported defect, and CONTRACT.md 10.116 is the ruling that closes it.
+
+        The number is read off the widgets rather than written in here.  It is the body's own
+        ``minimumSizeHint`` -- the widest row the panel holds at this moment, plus whichever note
+        line is showing -- beside what the frame and the vertical bar take away from the viewport.
+        Writing a literal instead would be wrong twice over: a table row that gets narrower (the
+        direction field, a folded section) has to lower the floor with it, and a wider one has to
+        raise it, or the panel clips itself again while still believing it promised otherwise.
+
+        The reservation is deliberately one-sided: :data:`Qt.ScrollBarAlwaysOff` on the vertical bar
+        would make the bar cost nothing and the floor shrink to the rows alone, and an ``AsNeeded``
+        bar over a body far taller than any dock is a bar that *will* appear, so its room is part of
+        what the rows need in order to be read.  Being 12 px generous costs slack; being 12 px short
+        reproduces the defect.
+        """
+        try:
+            demand = int(self.host.minimumSizeHint().width())
+        except Exception:  # pragma: no cover - body torn down mid-teardown
+            return 0
+        if demand <= 0:
+            return 0
+        chrome = 0
+        try:
+            chrome += 2 * max(0, int(self.scroll.frameWidth()))
+        except Exception:  # pragma: no cover - area torn down
+            pass
+        try:
+            if self.scroll.verticalScrollBarPolicy() != Qt.ScrollBarAlwaysOff:
+                chrome += max(0, int(self.scroll.verticalScrollBar().sizeHint().width()))
+        except Exception:  # pragma: no cover - bar policy unreadable
+            pass
+        return demand + chrome
+
+    def _apply_row_floor(self) -> int:
+        """Write :meth:`row_floor_width` as the scroll area's own minimum, and return the figure.
+
+        Set on the area and not on the tab: the area's frame, the room its vertical bar takes and the
+        container's margins then add themselves up inside Qt's layout instead of being guessed here,
+        which is the only version of this that stays true when the panel is embedded, tabified or
+        floated.  A top-level whose layout carries a minimum is *refused* that resize rather than
+        given a narrower widget to paint into, and that is the whole mechanism -- the panel stops
+        being able to stand in a shape where its own rows are cut.
+
+        Idempotent, because this runs on a show: writing the same number again is skipped, so a panel
+        that is shown, hidden and shown again does not ask its container for a new size each time.
+        It cannot make a panel narrower than an owner already asked for either -- raising a minimum is
+        the only move made here -- so :meth:`atreeviewer.ui.dock_manager.DockManager._apply_content_floor`
+        reads this figure back as the panel author's own ``_floor_base`` and keeps it.
+        """
+        need = self.row_floor_width()
+        if need <= 0:
+            return 0
+        try:
+            if int(self.scroll.minimumWidth()) != need:
+                self.scroll.setMinimumWidth(need)
+        except Exception:  # pragma: no cover - area torn down
+            return 0
+        return need
+
     # ---------------------------------------------------------------- lifecycle
     def showEvent(self, event) -> None:  # noqa: N802 - Qt naming
         """Re-read the session whenever the panel comes back on screen.
@@ -2375,11 +2448,16 @@ class AdvancedRenderTab(QWidget):
         A hidden panel emits nothing, so an edit made from the CLI or from another route
         while it was away has to be picked up on the way back in.  The read is one door
         call per show, not a poll, and a session with nothing to say leaves the rows alone.
+
+        The width floor is re-read after that call and not before: the sync can show the gate or the
+        quiet line, and either one is a label inside the body whose text is part of what the panel has
+        to be wide enough to paint (:meth:`row_floor_width`).
         """
         super().showEvent(event)
         if self._disposed:
             return
         self.sync_from_session()
+        self._apply_row_floor()
         if self._frames:
             self.frames_requested.emit()
 
