@@ -2349,6 +2349,16 @@ class HierarchyOutlineTab(QWidget):
         search_row.setSpacing(theme.SPACING)
         self.search = QLineEdit(bar)
         self.search.setObjectName("hierarchySearch")
+        # 10.53 asks for every editable control to hand the wheel on.  A line edit already does
+        # it in Qt 6 with no help from us -- measured on this tree, one notch delivered straight
+        # to this box left the text alone and came back unaccepted, and the same notch on a
+        # ``QComboBox`` or a ``QDoubleSpinBox`` moved a value -- because ``QLineEdit`` implements
+        # no ``wheelEvent`` at all and ``QWidget``'s ignores the event.  Its focus policy is
+        # ``Qt.StrongFocus`` (11) rather than the ``Qt.WheelFocus`` (15) the two classes above are
+        # born with, so the cursor half of the ruling needs nothing here either.  A plain
+        # ``QLineEdit`` is therefore kept, and the behaviour is pinned by
+        # ``TestWheelHandsOnAcrossPanels`` in ``tests/test_ui_docks.py`` instead of by a subclass:
+        # a wrapper would guard a default this panel does not own and cannot see.
         # Three of the four things the old row text showed are searchable; saying "node"
         # alone made a person type a material name into a box that claimed not to take one.
         self.search.setPlaceholderText("node, kind, material")

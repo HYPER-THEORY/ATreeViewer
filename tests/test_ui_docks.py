@@ -38,10 +38,11 @@ from PySide6.QtCore import (  # noqa: E402
 from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QWheelEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
-    QAbstractButton, QApplication, QCheckBox, QComboBox, QDockWidget, QDoubleSpinBox,
-    QGraphicsItem, QGroupBox,
+    QAbstractButton, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDockWidget,
+    QDoubleSpinBox, QGraphicsItem, QGroupBox,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QPushButton,
-    QRadioButton, QSizeGrip, QSizePolicy, QSpinBox, QStyle, QTabBar, QToolButton, QTreeView, QWidget,
+    QRadioButton, QScrollArea, QSizeGrip, QSizePolicy, QSlider, QSpinBox, QStyle, QTabBar,
+    QToolButton, QTreeView, QVBoxLayout, QWidget,
 )
 import shiboken6  # noqa: E402
 
@@ -70,6 +71,9 @@ from atreeviewer.ui.hierarchy_outline import (  # noqa: E402
 )
 from atreeviewer.ui.main_window import MainWindow, _first_supported_file  # noqa: E402
 import atreeviewer.ui.main_window as ui_main  # noqa: E402  (for the dialog seams)
+# The two panels' own modules, for the wheel guards that name a class instead of a behaviour.
+import atreeviewer.ui.material_editor as ui_material  # noqa: E402
+import atreeviewer.ui.status_overlay as ui_overlay  # noqa: E402
 from atreeviewer.ui.material_editor import (  # noqa: E402
     DEFAULT_ALPHA_CLIP, ROW_H, SWATCH_PX, MaterialEditorTab, _RowLabel,
     authored_view, image_from_block, normalize_kind, sanitize_path,
@@ -7297,6 +7301,374 @@ class TestWheelDoesNotEdit(unittest.TestCase):
         field.setFocus()
         _pump(4)
         self.assertTrue(field.hasFocus(), "the field lost its cursor with the bit")
+
+
+# ---------------------------------------------------------------------------
+# the same rule for the panels 10.53 did not name, and for the list underneath
+# ---------------------------------------------------------------------------
+
+#: The Qt handlers that step a value.  A control whose wheel resolves to one of these is the
+#: defect whatever class it was built as: ``QComboBox`` moves an entry, ``QAbstractSpinBox``
+#: steps a number and ``QAbstractSlider`` moves a handle, and all three do it on a hover that
+#: nobody meant as an edit.
+_QT_STEPPING_WHEELS = (
+    "QAbstractButton.wheelEvent", "QAbstractSpinBox.wheelEvent", "QAbstractSlider.wheelEvent",
+    "QComboBox.wheelEvent", "QDoubleSpinBox.wheelEvent", "QSlider.wheelEvent",
+    "QSpinBox.wheelEvent",
+)
+
+#: The classes whose instances hold a value a notch could corrupt.  A ``QScrollBar`` is
+#: deliberately absent: the bar is what the notch was aimed at, and a wheel over it belongs to
+#: the bar.
+_EDITABLE_KINDS = (QComboBox, QAbstractSpinBox, QSlider, QLineEdit, QCheckBox, QRadioButton)
+
+
+def _wheel_walk(widget: QWidget, pos: QPoint, steps: int):
+    """One notch at ``pos`` in ``widget`` coordinates, handed up the parents until accepted.
+
+    ``QApplication.sendEvent`` stops at the widget it is given -- the walk to the parent that
+    :func:`_send_wheel`'s ``ignore()`` exists to trigger happens in ``QWidgetWindow``, before any
+    widget sees the event, and PySide6 binds no way to post a spontaneous wheel at a child
+    (CONTRACT.md 10.53 records the limit and the same conclusion).  So the documented rule is
+    replayed here hop by hop, which is the only way the half the ruling is *about* -- the list
+    moving -- becomes an observation instead of a quotation.
+
+    Returns ``(accepted_by, hops)``: the widget that finally took the notch, or ``None`` when
+    nothing did, and how many widgets the notch went through to get there.
+    """
+    global_pos = widget.mapToGlobal(pos)
+    receiver = widget
+    hops = 0
+    while receiver is not None and hops < 24:
+        local = receiver.mapFromGlobal(global_pos)
+        event = QWheelEvent(QPointF(local), QPointF(global_pos), QPoint(0, 0),
+                            QPoint(0, 120 * steps), Qt.NoButton, Qt.NoModifier,
+                            Qt.NoScrollPhase, False)
+        QApplication.sendEvent(receiver, event)
+        hops += 1
+        if event.isAccepted():
+            return receiver, hops
+        receiver = receiver.parentWidget()
+    return None, hops
+
+
+def _scroll_host(child: QWidget, height: int = 1600):
+    """``child`` on a tall page inside a visible scroll area, with the bar primed mid-range.
+
+    The bar is parked away from both ends on purpose: a notch at the top of a list that cannot
+    scroll up is indistinguishable from a notch the list never received.
+    """
+    area = QScrollArea()
+    area.setWidgetResizable(False)
+    area.resize(360, 320)
+    page = QWidget()
+    page.setFixedSize(320, height)
+    layout = QVBoxLayout(page)
+    layout.setContentsMargins(8, 8, 8, 8)
+    layout.addWidget(child)
+    layout.addSpacing(height - 160)
+    area.setWidget(page)
+    area.show()
+    _pump(8)
+    bar = area.verticalScrollBar()
+    bar.setValue((int(bar.minimum()) + int(bar.maximum())) // 2)
+    _pump(4)
+    return area, page, bar
+
+
+def _wheel_guard_calls(module_name: str, class_name: str) -> list:
+    """What ``class_name.wheelEvent`` in ``atreeviewer/ui/<module_name>.py`` hands the event to.
+
+    The attribute names the method calls, empty when the class defines no such method.  Reading
+    the method out of the source rather than off the live widget is what makes an inherited
+    guard visible to a gate: behaviour alone cannot tell "this panel hands the wheel on" from
+    "the shared widget file happens to, today".  ``accept`` in the list is the mistake the
+    ruling names -- a notch the panel swallows never reaches the list it was aimed at.
+    """
+    path = os.path.join(_PKG_ROOT, "atreeviewer", "ui", "%s.py" % module_name)
+    with open(path, "r", encoding="utf-8") as handle:
+        tree = ast.parse(handle.read(), filename=path)
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            for member in node.body:
+                if isinstance(member, ast.FunctionDef) and member.name == "wheelEvent":
+                    return [child.attr for child in ast.walk(member)
+                            if isinstance(child, ast.Attribute)
+                            and isinstance(child.ctx, ast.Load)]
+    return []
+
+
+class TestWheelHandsOnAcrossPanels(unittest.TestCase):
+    """The panels 10.53 reached by inheritance, plus the half it had to take on faith.
+
+    :class:`TestWheelDoesNotEdit` covers the material panel's rows and stops at the widget: it
+    proves the control handed the notch on and cites Qt for the list then scrolling, because a
+    synthetic event cannot be made to walk.  The user widened the complaint from that one panel
+    to the application, so this class adds what that leaves open.  The HUD's three dropdown rows
+    are the sharpest case in the program -- the card floats over the viewport, so the notch a
+    person makes with the pointer on a row is the viewport's own camera zoom, and a row that kept
+    it changed the visualization channel instead of pulling the camera in.  The outliner's search
+    field is the one editable control Qt already refuses the wheel for, which is worth measuring
+    rather than assuming.  And the scroll half is measured by replaying the walk against a plain
+    ``QDoubleSpinBox`` in the same list, so that "the bar did not move" cannot quietly mean "the
+    notch never arrived".
+    """
+
+    def setUp(self):
+        self.app = _app()
+
+    def _centre(self, widget) -> QPoint:
+        return QPoint(int(widget.width()) // 2, int(widget.height()) // 2)
+
+    def _editor(self, width: int = 505, height: int = 300) -> MaterialEditorTab:
+        """A material panel with a model loaded, so the list has rows and a bar to scroll."""
+        tab = MaterialEditorTab(controller=FakeController(9, materials=2))
+        self.addCleanup(_destroy, tab)
+        tab.resize(width, height)
+        tab.show()
+        _pump(8)
+        tab.refresh()
+        tab.set_model(0, "megaplant_leaves")
+        _flush_deletes()
+        _pump(8)
+        return tab
+
+    def _hud(self):
+        """The corner's control stack in a scroll area it does not normally have.
+
+        ``OverlayControls`` is the class the card builds and the one that holds the three rows.
+        Giving it a scroll area is what makes the pass-on half measurable at all: inside
+        :class:`StatusOverlay` the parent chain ends at the viewport, which has no bar to move.
+        """
+        controls = ui_overlay.OverlayControls()
+        self.addCleanup(_destroy, controls)
+        controls.set_backends(["compute", "hardware"], "hardware")
+        controls.set_channels(["vertex_normal", "world_normal", "depth"], "world_normal")
+        controls.set_granularities(["Voxel", "Voxel Brick"], "Voxel")
+        area, page, bar = _scroll_host(controls)
+        self.addCleanup(_destroy, area)
+        self.addCleanup(_destroy, page)
+        return controls, area, bar
+
+    # -- the scroll half: a notch handed on has to arrive somewhere useful ------
+    def test_an_ignored_notch_moves_the_list_it_was_aimed_at(self):
+        """The panel's own field passes the notch down to the list, in both directions.
+
+        A value that merely stayed put is half of 10.53; the other half is the row the person was
+        aiming at actually arriving.  The notch is walked up the chain here, so the bar under
+        ``clip_spin`` and under the Shading Model row has to move, and the widget that ends the
+        walk has to be the list's own machinery rather than another control.
+        """
+        tab = self._editor()
+        bar = tab.props_scroll.verticalScrollBar()
+        self.assertGreater(int(bar.maximum()), 0,
+                           "the list does not overflow, so it has no scroll to be handed")
+        for label, control in (("Alpha Clip", tab.clip_spin),
+                               ("Shading Model", tab.model_combo)):
+            for steps in (1, -1):
+                bar.setValue((int(bar.minimum()) + int(bar.maximum())) // 2)
+                _pump(4)
+                before = int(bar.value())
+                value = (float(control.value())
+                         if isinstance(control, QAbstractSpinBox) else control.currentIndex())
+                logged = len(tab.change_log)
+                accepted_by, hops = _wheel_walk(control, self._centre(control), steps)
+                _pump(4)
+                self.assertNotEqual(int(bar.value()), before,
+                                    "%s handed the notch on and the list still did not scroll"
+                                    % label)
+                self.assertEqual(value, float(control.value())
+                                 if isinstance(control, QAbstractSpinBox)
+                                 else control.currentIndex(), "%s took the notch after all" % label)
+                self.assertEqual(len(tab.change_log), logged,
+                                 "the hover wrote the material through %s" % label)
+                self.assertIsNotNone(accepted_by,
+                                     "%s: %d hops and nothing ever took the notch" % (label, hops))
+                self.assertNotIsInstance(accepted_by, _EDITABLE_KINDS,
+                                         "%s: the notch stopped at a %s, not at the list"
+                                         % (label, type(accepted_by).__name__))
+
+    def test_a_plain_field_in_the_same_list_eats_the_same_notch(self):
+        """The control that keeps the case above from passing on an undelivered event.
+
+        Same scroll area, same walk, one difference: a bare ``QDoubleSpinBox`` in that list steps
+        itself, ends the walk at itself and leaves the bar exactly where it was.  If this ever
+        reports a moved bar, the guarded rows above are scrolling for some reason that has
+        nothing to do with ``ignore()``.
+        """
+        tab = self._editor()
+        bar = tab.props_scroll.verticalScrollBar()
+        plain = QDoubleSpinBox(tab.props_host)
+        self.addCleanup(_destroy, plain)
+        plain.setRange(0.0, 1.0)
+        plain.setSingleStep(0.01)
+        plain.setValue(0.5)
+        tab.props_layout.addWidget(plain)
+        _pump(6)
+        bar.setValue((int(bar.minimum()) + int(bar.maximum())) // 2)
+        _pump(4)
+        before = int(bar.value())
+        accepted_by, hops = _wheel_walk(plain, self._centre(plain), 1)
+        _pump(4)
+        self.assertEqual(hops, 1, "the plain field handed the notch on: %d hops" % hops)
+        self.assertIs(accepted_by, plain, "something else took a notch a plain field takes")
+        self.assertAlmostEqual(float(plain.value()), 0.51, places=6,
+                               msg="the notch never reached the plain field")
+        self.assertEqual(int(bar.value()), before,
+                         "the bar moved under a field that swallows, so the walk proves nothing")
+
+    def test_a_notch_over_a_hud_row_leaves_the_choice_and_scrolls_the_list(self):
+        """The card's three dropdowns: no new selection, and the notch lands below them.
+
+        These rows are the ones 10.53 handed to ``icons.ThemedComboBox`` as a side effect -- "the
+        HUD's two dropdowns inherited both halves unasked" -- and the inheritance is stated in
+        ``status_overlay.py`` as well now, because the card sits on the viewport and a notch kept
+        here was a camera zoom lost there.
+        """
+        controls, _area, bar = self._hud()
+        for combo in (controls.backend_combo, controls.channel_combo,
+                      controls.granularity_combo):
+            self.assertGreater(combo.count(), 1,
+                               "the row is empty, so a still index proves nothing")
+            for steps in (1, -1):
+                bar.setValue((int(bar.minimum()) + int(bar.maximum())) // 2)
+                _pump(4)
+                before = int(bar.value())
+                index = combo.currentIndex()
+                event = _send_wheel(combo, self._centre(combo), steps)
+                self.assertFalse(event.isAccepted(),
+                                 "the %s row kept the notch" % combo.objectName())
+                accepted_by, hops = _wheel_walk(combo, self._centre(combo), steps)
+                _pump(4)
+                self.assertEqual(combo.currentIndex(), index,
+                                 "a hover moved the %s row to %r"
+                                 % (combo.objectName(), combo.currentText()))
+                self.assertNotEqual(int(bar.value()), before,
+                                    "the row ignored the notch and the list did not take it")
+                self.assertIsNotNone(accepted_by,
+                                     "the notch was dropped after %d hops" % hops)
+
+    def test_a_notch_over_the_outline_search_box_leaves_the_text_alone(self):
+        """The outliner's field: measured, not subclassed, because Qt already hands it on.
+
+        ``QLineEdit`` implements no ``wheelEvent`` -- the handler a notch resolves to is
+        ``QWidget``'s, which ignores -- and its focus policy is born ``Qt.StrongFocus`` rather
+        than the ``Qt.WheelFocus`` a spin box and a combo box carry.  So the panel keeps the plain
+        class, and this case is what notices if that default ever changes: the text stays, the
+        event comes back unaccepted, and the list underneath still scrolls.
+        """
+        tab = HierarchyOutlineTab(controller=FakeController(12))
+        self.addCleanup(_destroy, tab)
+        edit = tab.search
+        edit.setText("leaf")
+        _pump(6)
+        event = _send_wheel(edit, self._centre(edit), 1)
+        self.assertFalse(event.isAccepted(), "the search field took the notch")
+        self.assertEqual(edit.text(), "leaf", "the hover edited the filter")
+        self.assertFalse(int(edit.focusPolicy()) & (int(Qt.WheelFocus) & ~int(Qt.StrongFocus)),
+                         "the hover moves the cursor into the search field")
+        area, page, bar = _scroll_host(edit)
+        self.addCleanup(_destroy, area)
+        self.addCleanup(_destroy, page)
+        before = int(bar.value())
+        accepted_by, hops = _wheel_walk(edit, self._centre(edit), 1)
+        _pump(4)
+        self.assertEqual(edit.text(), "leaf", "the walk edited the filter")
+        self.assertNotEqual(int(bar.value()), before,
+                            "the field handed the notch on and nothing scrolled")
+        self.assertIsNotNone(accepted_by, "the notch was dropped after %d hops" % hops)
+
+    # -- the guards: what the tree is built from, and what the file says --------
+    def test_every_editable_widget_in_the_three_panels_answers_for_the_wheel(self):
+        """The live tree is walked, so a control nobody thought to list still has to answer.
+
+        Two answers are allowed.  ``QWidget.wheelEvent`` is Qt's own ignore, which is what a line
+        edit, a check box and a button resolve to and what makes a subclass of those so much
+        ceremony around a default.  Anything else has to be a method this repository wrote.  A
+        handler that resolves to one of Qt's stepping classes -- ``QComboBox``,
+        ``QAbstractSpinBox``, ``QAbstractSlider`` -- is the defect, and this catches it even when
+        the value happens to sit where a notch cannot move it today.
+        """
+        tab = self._editor(505, 900)
+        overlay = StatusOverlay()
+        self.addCleanup(_destroy, overlay)
+        controls = overlay.enable_controls()
+        controls.set_backends(["compute", "hardware"], "hardware")
+        controls.set_channels(["vertex_normal", "world_normal"], "world_normal")
+        controls.set_granularities(["Voxel", "Voxel Brick"], "Voxel")
+        overlay.resize(560, 380)
+        overlay.show()
+        _pump(8)
+        outline = HierarchyOutlineTab(controller=FakeController(12))
+        self.addCleanup(_destroy, outline)
+        outline.resize(560, 460)
+        outline.show()
+        _pump(8)
+        walked = 0
+        for label, panel in (("material editor", tab), ("status overlay", overlay),
+                             ("hierarchy outliner", outline)):
+            for widget in panel.findChildren(QWidget):
+                if not isinstance(widget, _EDITABLE_KINDS) or not widget.isVisible():
+                    continue
+                walked += 1
+                handler = type(widget).wheelEvent
+                qual = getattr(handler, "__qualname__", "") or ""
+                module = getattr(handler, "__module__", "") or ""
+                if qual == "QWidget.wheelEvent":
+                    continue
+                self.assertNotIn(qual, _QT_STEPPING_WHEELS,
+                                 "%s: a %s resolves the wheel to Qt's %s"
+                                 % (label, type(widget).__name__, qual))
+                self.assertTrue(module.startswith("atreeviewer.ui."),
+                                "%s: a %s answers the wheel with %s, which this repository did "
+                                "not write" % (label, type(widget).__name__, qual))
+        # Measured on this tree: 13 in the material panel with a model loaded (five number
+        # fields, the five line edits inside them, two dropdowns and the two-sided switch), 3 in
+        # the HUD card, 1 in the outliner.  A walk that built no rows at all would pass every
+        # assertion above, so the floor is stated rather than inferred.
+        self.assertGreaterEqual(walked, 17,
+                                "the walk saw %d editable widgets, not the three panels" % walked)
+
+    def test_the_two_panels_state_their_own_wheel_guard(self):
+        """The source, not the behaviour: an inherited guard is one shared-file edit away.
+
+        ``_SpinBox``, ``_ComboBox`` and ``HudComboBox`` each name the notch and each say
+        ``ignore()`` for themselves, so neither panel depends on what ``atreeviewer/ui/icons.py``
+        happens to do for the rest of the app -- and the rows the panels build really are
+        instances of those classes, not of a Qt class that inherits the rule from somewhere else.
+        """
+        for module_name, class_name in (("material_editor", "_SpinBox"),
+                                        ("material_editor", "_ComboBox"),
+                                        ("status_overlay", "HudComboBox")):
+            calls = _wheel_guard_calls(module_name, class_name)
+            self.assertTrue(calls, "%s.%s defines no wheelEvent of its own"
+                            % (module_name, class_name))
+            self.assertIn("ignore", calls,
+                          "%s.%s does not call ignore(): the notch is swallowed, not handed on"
+                          % (module_name, class_name))
+            self.assertNotIn("accept", calls,
+                             "%s.%s accepts the event, which stops the list from scrolling"
+                             % (module_name, class_name))
+        tab = self._editor(505, 900)
+        for combo in (tab.material_combo, tab.model_combo):
+            self.assertIs(type(combo), ui_material._ComboBox,
+                          "the panel builds a %s, so its guard is not on this row's path"
+                          % type(combo).__name__)
+        spins = tab.findChildren(QDoubleSpinBox)
+        self.assertTrue(spins, "the panel built no number field to check")
+        for spin in spins:
+            self.assertIs(type(spin), ui_material._SpinBox,
+                          "a number field is a plain %s" % type(spin).__name__)
+        overlay = StatusOverlay()
+        self.addCleanup(_destroy, overlay)
+        overlay.enable_controls().set_backends(["compute", "hardware"], "hardware")
+        overlay.show()
+        _pump(6)
+        combos = overlay.findChildren(QComboBox)
+        self.assertEqual(3, len(combos), "the HUD card has %d dropdown rows" % len(combos))
+        for combo in combos:
+            self.assertIs(type(combo), ui_overlay.HudComboBox,
+                          "the HUD builds a %s" % type(combo).__name__)
 
 
 # ---------------------------------------------------------------------------
