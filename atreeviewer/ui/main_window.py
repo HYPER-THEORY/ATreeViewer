@@ -2001,6 +2001,11 @@ class MainWindow(QMainWindow):
             # Which is not necessarily the arrangement the archive described: a restore that
             # refused a partial geometry says so here rather than leaving the mode to imply it.
             "layout_note": self.docks.restore_note(),
+            # And not necessarily the split the arrangement asked for, either: a dock will not be
+            # drawn narrower than the rows it holds, and when that minimum outranks the share the
+            # viewport ratio offered, the split that lands is the honest one and not the pretty one.
+            # Readable rather than inferred from a screenshot (CONTRACT.md 10.71).
+            "balance_note": self.docks.balance_note(),
             "close_errors": self.docks.close_errors(),
             "status": self.status_messages(),
             "error": self._last_error,
