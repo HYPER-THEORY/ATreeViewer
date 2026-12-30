@@ -9457,6 +9457,188 @@ Windows 上带边框与标题栏，于是截图是 368x805 而不是请求的 36
 
 ---
 
+## 10.115 九条形制律落成一道可跑的仪器：`tests/test_arp_ui_rules.py`（47 例），阈值取 unmapped 实测，欠账以 BLOCKED 上账
+
+**本节只登记仪器，不改写任何产品事实。** 10.113 立了律，本节立的是"律回不去"那一半。
+换号本身就是本轮第一件事，而它的理由就是它自己：上一轮 dev7 把九条律写成 38 例时，这一节
+被挂在 `## 10.114` 之下，而 10.114 已经是"量测窗口根本不许映射"那一节——同一份文档两个同号
+节，此后每一句"10.114 说"都得先猜它指的是窗口还是指仪器，本节正文里就有两处这样的句子。
+dev1 / arp-ui-guards 本轮把它升到 10.115，并把"一节一号"写成断言
+（`PendingAllowListTest.test_the_contract_heads_each_ruling_number_once`）：节号是 BLOCKED 账、
+提交说明与欠账行共用的引用键，重号是一次断链，不是排版偏好。仪器登记的三件事照旧：量出来
+的阈值、为什么必须起一个 Qt 子进程、以及今天仍然欠着的 12 条。
+
+**零、本节每个数字都以 `mapped False` 为前提。** 10.114 重写之后，量测窗口在 `show()` 之前
+就被 arms 上 `Qt.WA_DontShowOnScreen`，它哪一块屏都不映射；映射过的窗口带一层 Windows 边框与
+标题栏，而那层框会被算进客户区。代价正好落在宽度上（同一台仪器，同一个 commit）：
+
+| 面板宽 | 旧读数（带框） | **现读数（unmapped）** |
+|---|---|---|
+| 360 | 332 | **324** |
+| 420 | 392 | **384** |
+| 473 | 445 | **437** |
+
+也就是 `viewport = panel_width - VIEWPORT_CHROME_W`，`VIEWPORT_CHROME_W = 36`：实测 300→264、
+360→324、420→384 三点同值，在 `offscreen` 插件上重测同样三点仍是 36，所以它是这块面板的属性，
+不是显示器或平台的属性。旧值 28 是窗口框漏进客户区的产物，于是 10.113 之后被反复引用的
+`332 / 392 / 445` 三个数自本节起作废，替换成 `324 / 384 / 437`。dock 那一半没有动——映射与否
+改的是裸窗口的客户区，dock 里根本没有窗口框：同一轮重测复现 743 px 窗口最小 → ARP dock
+650 px → `scroll.minimumWidth()` 626 px → viewport 614 px，`MIN_VIEWPORT_W` 与 `MIN_WINDOW_W`
+两个阈值原样保留，这本身就是要区分"框变了"和"面板变了"的两块地方。
+
+**一、阈值是量出来的，不是挑出来的**（2026-12-30，PySide6 6.11.2，style `QStyleSheetStyle`，
+unmapped 顶层停在副屏 `DELL U2412M`（DPR 1.0），四块面板按出厂排法挂进 `MainWindow`，
+`FakeController(0)`，窗口压到它自己接受的最小值）：
+
+- `MIN_VIEWPORT_W = 614`：最宽的一行 `light.dir` 的 `minimumSizeHint().width()` 恰好也是
+  614 px。这块板今天是"刚好放得下"，所以这道门禁是天花板，不是对现状的赞美。
+- `MIN_WINDOW_W = 743`：面板要更多宽度时最先动的不是行而是窗口边框，所以这一条单独钉住。
+  本轮把它失败时的话改成指名道姓：能抬这个数的只有 dev5 / arp-ui-floor 尚未写下的
+  10.116（见第五段），本文件没有资格替它抬。
+- `VIEWPORT_CHROME_W = 36`：见上表。它被断言而不是被假设，`CaptureParkingTest` 里
+  `viewport == asked_width - 36` 与 `mapped is False` 是同一条例子的两半。
+- 行 label 的字数上限**不在本文件里**，读的是 `params.LABEL_LIMIT`（实测 = 22）。上一轮这里
+  自己钉了个 17，并把 `enable` 挂成欠账；而 `params.py` 表头写明 22 就是为了容纳
+  "Enable Advanced Render"（22 字符，advance 131 px，名列 148 px，剪不掉），
+  `tests/test_advrender_params.py` 又把上限钉在这一行上——17 不是量错，是抢了一个产品已经决定
+  并量过的决定，而一个测试文件悄悄留着更严的第二份常量正是"同一条律在两处被争论"的形状。
+  本轮删掉这个第二上限，另加一例
+  `RowLabelLengthTest.test_the_label_ceiling_is_declared_once_and_this_file_does_not_keep_a_second_one`
+  禁止本文件再留一个（AST 扫模块级 `*LABEL_LIMIT` 绑定，`PROSE_LABEL_LIMIT` 除外）。实测 50 行
+  label 为 4 到 22 字符（`Size` 最短，`enable` 到顶），最宽 advance 131 px——旧版本节写的
+  "8 到 17 字符，最长三条 GTAO Height Scale / Contact Thickness / Ambient Intensity" 两头都错，
+  作废。
+- `RADIUS_DECLARATIONS = 52`：`theme.build_qss()` 里 `border-radius` 的声明条数，实测 52 条
+  全为 0。断言写成"不少于 52 且无一条非零"，因为一张空表也能让"没有非零值"通过。
+- `SPIN_MIN_W = 96`，并且数字框拆成两种角色分别断言（`_numeric_floor_groups`）：28 个值框
+  今天 `minimumWidth()` 全为 0、画出来 110/116/123/129 四种宽度，12 个 axis 单元同样全 0、
+  画出来 135/136/144——即一个 axis 单元比它旁边的值框还宽。值列要一个 ≥ 96 的共享下限，
+  axis 组只要"三格自定一致"：96 对值列是拦得住敷衍的下限，对一格只装 `255` 的第三通道
+  则是发明一个 dev7 没有论证过的数字。旧版本节把 40 个框当一个列、写"110 到 144 七种宽度"，
+  那是把两种角色混成一种。
+- `PROSE_LABEL_LIMIT = 0`：建好的面板上可见的散文 label 实测 3 条，137、120 与 246 字符。
+
+**二、几何断言得起子进程，而且这个子进程自己选插件。** 本文件自己不 import PySide6：
+contract 7 把 Qt 关在 ui 层与白名单测试里，`tests/test_static_checks.py` 的 `QT_ALLOWED_FILES`
+逐条枚举，本文件不在其上也不得自行加列；同一条门禁还禁止 `tests/**` 触达 `tools/**`，所以
+10.113 给人看的那台截图仪器 `tools/arp_ui_shot.py` 不能被测试复用——探针只好自带一份 10.114
+的形状，而"自带"这件事本身也被断言（见第三段）。办法是起一个子进程，只 import 产品模块，
+量一次 `MainWindow` 加三块窄板，打一份 JSON：一次约 2.7 s，47 例共享同一份。
+
+插件必须由子进程在自己的进程里写：`tests/selftest.py` 会给档位跑强制
+`QT_QPA_PLATFORM=offscreen`，而 offscreen 的量测与出厂样式不一致——同一块板 unmap 之后在
+offscreen 上量到 viewport **704** px 而不是 614、窗口最小 **817** 而不是 743、最宽 demand 704
+而不是 614（旧版本节写的 "707" 是从带框的一次读数里抄的，作废）。所以凡是拿宽度说事的例子
+在非 `windows` 平台上 `skipTest` 而不是改口——10.23 说得很清楚，跳过的门禁不是通过的门禁。
+父进程在 spawn 之前把 ambient 的 `QT_QPA_PLATFORM` 从子进程环境里删掉，这正是 10.114 第一条
+"谁都不许 export 它"的形状：一次 shell 里的 `windows` 曾经让 49 个真窗口开在副屏之外的桌面上。
+
+**三、映射是断言出来的，不是记得住的。** `CaptureParkingTest` 六例：每一块 top-level 都落到了
+非主屏；**每一块都 `armed True` 且 `mapped False`**，`never_map_caught == 0`（网接住过哪怕一次，
+就说明这一轮的窗口是靠补救而不是靠先 arm），`viewport == width - 36` 三点成立；屏名与 DPR 同录
+且回读自 `windowHandle()`；停车没有把请求的宽度改成别的宽度。另外两处是源码级钉：
+`tools/arp_ui_shot.py` 里 `park_on_secondary` / `show_on_secondary` / `install_never_map` 三件
+仍在、arm 仍在 `show()` 之前、`setScreen` 仍在、`guard.caught` 仍在计数、`DEFAULT_WIDTHS` 仍是
+`300,360,420`、`DEFAULT_HEIGHT` 仍是 780；探针子进程自带的那一份里，`park()` 也是先 arm 后
+show，`installEventFilter` 排在 `QApplication` 之后，且除 `park()` 之外没有任何一处 `show()`。
+一份规则的两份拷贝必须能被证明是同一份规则，否则本节所有数字都只是在引用一次没人核对的排版。
+
+**四、`KNOWN_PENDING` 是工单，而且现在上账。** 面板此刻正被别的 owner 重写，一道在今天的
+main 上直接发红的门禁报的是噪声而不是缺陷，于是每条欠账登记为 `(gate, key, owner, contract, why)`，
+`why` 必须带一个数或一个文件名。本轮改的是**登记形式**：`_Guard.check` 命中已登记的欠账时不再
+静默扣掉然后报绿，而是把完整断言留在原地、调 `harness.skip_blocked(owner, contract, detail)`，
+`detail` 里带上实测数字——这条跳转会出现在 `tests/selftest.py` 的 "blocked tests (N)" 账表里，
+带 suite、条目、owner、contract 与等待原因。10.23 反对的是"没喂料的门禁"，而"发现了东西却
+报绿"的门禁比红更坏：读者分不清欠账与清白。今天上账 6 条，覆盖 12 个 key：
+
+本轮槽位归属（dev4 空闲，只做合并暂存，无人工作）——这张表是 owner 名的唯一出处，
+`test_every_parked_case_names_a_ruling_that_exists_and_a_slot_the_ruling_lists` 就按它核查：
+
+| 槽位 / 分支 | 这一轮做的事 |
+|---|---|
+| `dev1 / arp-ui-guards` | 本仪器的 47 例与 10.115 本节 |
+| `dev2 / arp-ui-labels` | 行 label 措辞与名列（`ROW_LABEL_W` 148 → 150） |
+| `dev3 / arp-ui-tooltip-gate` | tooltip 走 `arp_strings.tip`，gate 句走 `display_token` |
+| `dev5 / arp-ui-floor` | 面板/dock 宽度下限，让行不再被剪；10.116 为它留空 |
+| `dev6 / arp-ui-sentences` | 左侧说明文字简化对齐，底部三段散文删除 |
+| `dev7 / arp-ui-integrate` | `arp_sections.SectionHeader` 接进面板、数字框宽度、spin 箭头字形 |
+| `dev8 / arp-ui-vector` | `light.dir` 方向行（demand 614）的矢量适配 |
+
+| gate | 条数 | owner 槽位 | contract | 实测到的欠账 |
+|-----|-----|-----------|---------|------------|
+| `numeric-size` | 2 | dev7 / arp-ui-integrate | 10.115 | 28 个值框与 12 个 axis 单元 `minimumWidth()` 全为 0 |
+| `spin-arrow` | 1 | dev7 / arp-ui-integrate | 10.115 | 表里摆了 7x4 的箭头格而面板无人构造画它的类 |
+| `prose` | 3 | dev6 / arp-ui-sentences | 10.113 | 137 / 120 / 246 字符三段，用户点名逐字删掉的那三段 |
+| `tooltip` | 1 | dev7 / arp-ui-integrate | 10.113 | 活的 docked 面板上 189 条 tooltip 有 116 条超 80，最长 302 |
+| `display-token` | 2 | dev7 / arp-ui-integrate | 10.113 | 两个 mode 下拉显示 3 条与 4 条小写 token，而同板 AO 组打印 GTAO/DFAO/TAA |
+| `wheel` | 3 | dev7 / arp-ui-integrate、dev3 / arp-ui-tooltip-gate | 10.113 | `advanced_render.py:864` 裸 `QSlider`、`:855` 裸 `QCheckBox`、`material_editor.py:730` 裸 `QCheckBox` |
+
+一处合并顺序上的真问题，写在这里而不是藏在账里：`prose` 三条记给 dev6 / arp-ui-sentences，
+他们的分支确实把两段 `INERT_NOTES` 与 `MASTER_OFF_NOTE` 搬去了 `fidelity_notes`；而
+`arp-ui-integrate` 现在的样子仍在它自己那份 `advanced_render.py:1565` 把三段建进
+`self._note_labels`。两支落地的先后决定这三行是关掉还是重新打开，所以本文件把它记成一条欠账
+而不是"已经解决"——一道由合并顺序而不是由代码回答的门禁，不是门禁。
+
+上一轮登记的 `hint-jargon` 3 条与 `label:enable` 1 条本轮不在名单里，各自的原因也不同：前者
+的三处 hint 已经在表里被改写（`_hint_jargon_sites()` 现在实测返回空，名单若还留着它们就会
+被下面的 stale 断言当场抓出），后者是产品已经用 22 字符上限把 `enable` 判为合规（见第一段）。
+名单的形状本身也是被断言的：
+
+- key 里不带行号。一次修好把调用挪六行，不该同时既解锁又变陈旧。
+- `test_every_parked_case_is_still_something_the_product_owes` 反向核查每一条：欠账修好了而
+  名单还留着，这条例子就红。抄的是 `tests/test_static_checks.py` 对 `QT_ALLOWED_FILES` 那条
+  stale 断言的形状。
+- `test_every_parked_case_names_a_ruling_that_exists_and_a_slot_the_ruling_lists` 核查两个引用键：
+  contract 必须是 `docs/CONTRACT.md` 真有的节号，owner 必须是上面那张槽位表里点到的槽位——
+  槽位表写在裁定里而不是抄进测试里，理由与 `params.LABEL_LIMIT` 一样：第二份名单就是第二个
+  权威。
+- 部分修好不算修好。数字框若统一到一个正的但小于 96 的下限，产生的是
+  `panel:spin-floor-too-small:<n>` 这个不在名单里的 key，门禁照红；两种角色各留一套宽度也会
+  产生 `panel:<role>-floors-not-one:<...>`，同样不在名单里。
+- gate 名不许打错。`_asserted_gates()` 扫本文件里真正调过 `self.check("...")` 的名字，名单里
+  出现一个没人断言的 gate，就是给一条没在跑的规则开了豁免。
+- 没有条目的 gate——行宽、对齐、标题层级、圆角、调色板、缩写大写、箭头资产禁令、README
+  语法——今天就是绿的，一条豁免都不带。
+
+**五、10.116 留空。** 本节不占这个号，也不在文件里写它。它是 dev5 / arp-ui-floor 为 dock
+宽度下限要立的那一节；`MIN_WINDOW_W`、`MIN_VIEWPORT_W` 两个常数在 10.116 落地之前都只降不升，
+而本文件的失败文案已经把"抬它"这件事指名给了那个槽位。谁先把 10.116 写了，本节这条就作废。
+
+**本节登记的未落地产品改动**（只描述，动手的是各自 owner，本文件一行产品代码都没改）：
+`advanced_render.py` 的裸 `QSlider`（:864）与裸 `QCheckBox`（:855）换成 10.53 那个形状的
+wheel-safe 子类（override `wheelEvent` 调 `ignore()`，再落一个 `Qt.StrongFocus` 摘掉
+`Qt.WheelFocus`）；spin 箭头要么由面板真正构造的那个 spin 子类自己画（继承链上任何一级画了
+都算——本轮把 `_spin_arrow_painting` 从"逐类查 `paintEvent`"改成走类图，否则
+`class _ARPField(icons.ThemedDoubleSpinBox)` 这种正经修法会被判成没画），要么把
+`QSpinBox::up-arrow`/`::down-arrow` 两个块从表里撤掉让基础样式继续画；三段散文删掉，惰性改走
+状态栏与 tooltip；两个 mode 下拉的 `itemText` 走 `arp_strings.display_token` 而 `itemData`
+一字不动；tooltip 改喂 `params.hint()` 而不是 `spec.description`；值列与 axis 组各写各的
+`minimumWidth`；`material_editor.py:730` 是同一形制在 ARP 之外的最后一处，本轮没有任何槽位
+认领这个文件，所以它继续挂在 dev3 名下而不是随面板重写一起关掉。
+
+**门禁自查。** 本节改的是 `docs/CONTRACT.md` 与 `tests/test_arp_ui_rules.py`，一行产品代码都没
+动。仪器自己跑一遍：`py -3.11 tests/selftest.py --suite test_arp_ui_rules --budget 300` 是
+47 例 / 41 pass / 6 blocked-skip / 0 fail，本机 3.3 s；相邻三套同过（`test_static_checks`、
+`test_advrender_panel`、`test_static_rules` 合跑 183 pass / 0 fail / 4 skip，那 4 条 skip 是
+`test_static_rules` 里既有的、不带 owner 的跳，不进账表，已按形状报给本轮 owner 而不是本节
+新造的）。按 10.93 跑 `py tools/_rename.py --gate`：判决与 main checkout 上跑出来的是同一条
+（86 句离开、620 句到达、23 个文件），漂移在 `theme.py` 与 `viewport_tab.py` 的字句里，是本轮
+别人落的，既不由本节引起也不由本节修；`tests/test_model_strings.py` 60 例全过，
+`FROZEN_FINGERPRINT` 仍是 `fe5c0f5795d7c22d`，所以 10.98 的再冻结不需要随本节落地。
+
+**验收是看图，不是数数。** `py -3.11 tools/arp_ui_shot.py --out cache/arp_ui_fix/shots_dev1
+--widths 360,420,473 --height 780 --full --rows --popups` 三段都报
+`screen secondary DELL U2412M | mapped False`，viewport 324 / 384 / 437、over viewport 4/50、
+hidden 0、body 614x2560，与第一段那张表逐字对得上。图上看：`full_w360.png` 里四条 colour
+行的 Y/Z 格确实被剪在视口之外，底部三段散文照旧印着（这就是 `prose` 那三条欠账），
+`Filter` 一格显示小写 `pcf`、`popup_mode.png` 三格 `pcf / pcss / vsm`（`display-token` 两条），
+`row_float.png` 的箭头格是一段带中缝的空白而框已经摆好（`spin-arrow` 一条）。另跑一张
+`--widths 700`（viewport 664）作对照：`over viewport 0/50, fits_all True`，规则 1 的"放得下"
+那一半也在图上成立。一处必须写下来的不一致：值框 110/116/123/129 的四种宽度是 docked 614 视口
+上的形状，在 664 视口下 float 值框看着几乎同宽，真正刺眼的是 count 与 combo 框铺满整行而 float
+框只占右侧一格——所以 rule 7 的可见形状随视口变，本节断言抓的是 `minimumWidth() == 0` 这个
+不随视口变的事实，而不是某一张图里的观感。
+
 ## 10.116 面板的行宽是它的下限而不是愿望：地板按实测 demand 推导，被它挤掉的一边由 balance_note 点名
 
 **本节立的是一条下限的算法，不是一个数字。** 投诉是"控件一直延伸到窗口可见区域之外，右边被切掉
