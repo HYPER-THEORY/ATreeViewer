@@ -42,6 +42,14 @@ This file pins the caller half, in the only form that does not need a device:
   ``tools/gpu_frame_time.py`` does and reads the rows back before the window opens; that audit is
   pinned here, without a window and without a device, because a label nobody checks is a label
   somebody will publish again.
+* The capture instrument photographs a tooltip as Qt paints it.  Every ceiling gate until now read
+  ``widget.toolTip()`` -- the string handed to the painter.  ``tools/arp_ui_shot.py`` gained
+  ``--tooltips``, which opens ``QToolTip.showText`` (the door the hover timer itself uses), finds the
+  private ``QTipLabel`` that came out of it, and writes ``tip_<row>.png`` with the painted string,
+  its length, the label's pixels and the mapping evidence beside it.  That is pinned here as a tier
+  case, hosted inside the app the runner already fixed, because the claim that a tooltip can only be
+  photographed by mapping a window turned out to be false, and a claim that cheap to test should not
+  rest on a narrative.
 
 No pytest (contract 7), ASCII only, no device: a stand-in frame source counts the calls, which is
 the invariant.  The picture itself is evidenced with real frames in ``cache/host/``.
@@ -51,6 +59,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import shutil
 import sys
 import unittest
 
@@ -956,6 +965,375 @@ class TestInstrumentKeepsTheProcessItMeasures(unittest.TestCase):
         finally:
             _restore_environ(saved)
 
+
+# --------------------------------------------------------------------- tooltip mode
+#: The panel row the tooltip cases shoot when they want exactly one: the master switch, first in
+#: ``_order``, and the key ``tests/test_advrender_panel.py`` reaches for whenever it needs a row.
+TIP_ROW = "enable"
+
+#: A fixed sentence for the face probe -- see :func:`_face_reading`.  Ten digits and sixteen letters
+#: so the answer is a length per character rather than a coincidence about one glyph.
+FACE_PROBE = "abcdefghij0123456789klmnop"
+
+
+def _capture_instrument():
+    """``tools/arp_ui_shot.py`` loaded as a module, once per process.
+
+    By path like its two siblings above, because ``tests/test_static_checks.py`` keeps ``tests/``
+    out of ``tools/`` by reading import statements, and a test that typed ``from tools import
+    arp_ui_shot`` would break the boundary it lives behind.  Memoised on the module's own stem:
+    every case below needs the harness, a second ``exec_module`` of a file that only defines names
+    is pure cost, and a second ``Harness`` class would not be the one the first case used.
+    """
+    cached = sys.modules.get("arp_ui_shot")
+    if cached is not None:
+        return cached
+    path = os.path.join(_PKG_ROOT, "tools", "arp_ui_shot.py")
+    spec = importlib.util.spec_from_file_location("arp_ui_shot", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["arp_ui_shot"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _face_reading():
+    """``(families, advance)`` for the face this process can actually measure with.
+
+    The two numbers that settle whether a pixel figure means anything here.  ``families`` is the
+    size of the font database the platform loaded, and ``advance`` is what
+    ``QFontMetricsF.horizontalAdvance`` answers for :data:`FACE_PROBE` in the panel's own face.  On
+    this desktop the native platform answers 214 families and about 126 px; ``offscreen`` -- which
+    is what ``tests/selftest.py`` runs the tier on, and which this file may not second-guess --
+    loads an empty database and answers from a stand-in face, so the same string measures in the
+    300s.  A gate that asserts a byte count or an ink fraction against the second reading is a gate
+    measuring a font it does not have.
+    """
+    from PySide6.QtGui import QFont, QFontDatabase, QFontMetricsF
+    from PySide6.QtWidgets import QApplication
+
+    try:
+        families = len(QFontDatabase.families())
+    except (AttributeError, TypeError):  # pragma: no cover - older binding shape
+        families = len(QFontDatabase().families())
+    font = QApplication.instance().font() if QApplication.instance() else QFont()
+    return families, round(float(QFontMetricsF(font).horizontalAdvance(FACE_PROBE)), 2)
+
+
+def _require_real_face(case):
+    """Block a glyph-metric case while the platform has no font to measure, naming both numbers.
+
+    The rule this follows is :func:`tests.test_arp_vector._require_metrics`: the pixel half of a
+    claim is owed to the native run, the logical half stays live on either platform, and the reason
+    names its owner so an ownerless skip cannot go quiet (contract 10.9).  Nothing here writes
+    ``QT_QPA_PLATFORM``: the platform a tier runs on is ``tests/selftest.py``'s decision, and
+    ``tools/arp_ui_shot.py`` takes the native pictures inside its own process for exactly this case.
+    """
+    families, advance = _face_reading()
+    if families:
+        return
+    case.skipTest(
+        "BLOCKED(owner dev4 / arp-ui-tipshoot, contract 10.116): this platform loaded %d font "
+        "families and horizontalAdvance(%r) answers %s px for a 24-character string, so a byte "
+        "count, an ink fraction or a label width taken here measures a stand-in face and not the "
+        "one the panel ships.  The string half of the same claim -- the painted label is the "
+        "handed string, its length against params.HINT_LIMIT -- holds on either platform and is "
+        "asserted by the cases that do not call this one; the native reading is taken by "
+        "tools/arp_ui_shot.py --tooltips, and tests/selftest.py chooses the platform" % (
+            families, FACE_PROBE, advance))
+
+
+def _painted_pixels(path):
+    """``(distinct colours, size)`` of a saved PNG, counted here rather than taken on trust.
+
+    The mode's own ink sample is a claim the tool makes about bytes it wrote; a second door over
+    the same file is what stops a bug in the sampler from being invisible.  Every pixel is walked,
+    every second column, because a tooltip strip is a few hundred pixels wide and the point is
+    whether glyph edges exist at all.
+    """
+    from PySide6.QtGui import QImage
+
+    image = QImage(path)
+    if image.isNull():
+        return 0, [0, 0]
+    image = image.convertToFormat(QImage.Format.Format_ARGB32)
+    colours = set()
+    for y in range(0, image.height()):
+        for x in range(0, image.width(), 2):
+            colours.add(int(image.pixel(x, y)))
+    return len(colours), [image.width(), image.height()]
+
+
+class TestTooltipModePhotographsWhatQtPaints(unittest.TestCase):
+    """``--tooltips`` shoots the label Qt paints, and paints it without mapping anything.
+
+    The premise this case kills is the one that would have made the mode impossible: that a tooltip
+    is a real window, and a real window cannot be photographed from inside a run that rule 10.114
+    forbids from putting a frame on the owner's monitor.  Both plugins were measured on this desktop
+    (primary DELL P2725QE 2194x1234 at DPR 1.75, secondary DELL U2412M 1920x1200 at DPR 1.0 at
+    x=-1920), with :func:`tools.arp_ui_shot.install_never_map` on the application and nothing armed
+    by hand:
+
+    * ``windows``, the plugin the fleet publishes numbers from -- ``QToolTip.showText`` posts one
+      ``Show`` per label to a ``QRollEffect`` top level, the net arms it during that request
+      (``never_map_caught_added`` 8 for the eight rows, ``net_trips_per_tip`` 1.0), the witness
+      filter installed after it runs first and finds no platform window yet (``mapped_before_net``
+      0), and the ``QTipLabel`` left in ``app.allWidgets()`` has ``windowHandle()`` ``None``,
+      reports ``isVisible()`` false and still ``grab()``s legible glyphs -- measured at width 473 as
+      a 691x56 device grab for ``enable``, normalised to 395x32 logical -- while
+      ``QGuiApplication.topLevelWindows()`` lists 5 windows and 0 visible ones.  A label that never
+      had a window cannot have flashed one.
+    * ``offscreen``, which is what a tier case gets -- no ``Show`` is posted at all (``show_requests``
+      0, ``never_map_caught_added`` 0), the label does hold a handle, armed by the net, reporting
+      ``isVisible()`` false on a nameless screen, with 0 visible top levels at the grab.  Nothing
+      maps here either, by a different route.
+
+    Four things are therefore pinned on either plugin: the mode writes a real PNG for a named row and
+    the string Qt rendered is the string the panel handed it (so the picture is of *that* tooltip and
+    not of a recomposition); nothing mapped, which is 10.114's own question; the default set covers
+    one row of each control shape; and a row that hands no tooltip is refused instead of improvised.
+    The 80-character ceiling is asserted on the painted label, which is the claim 10.113 has so far
+    only been backed by reading ``widget.toolTip()`` -- the painter's input, not its output.
+
+    What this class does not claim on the tier is a text measurement.  Under ``offscreen`` the empty
+    font database makes ``label_px``, ``text_px``, ``word_wrap``, ``text_cut``, ``label_wider_than_text``
+    and the PNG's byte size figures about a face this process does not have -- measured as a 430 byte
+    file where the native run writes 3.4 kB for the same row -- so those live behind
+    :func:`_require_real_face`, and the cases above never read them.  ``painted_is_handed`` is the
+    exception that stays live: it compares two strings, and the label's text is the string Qt was
+    given whether or not it can lay it out.
+
+    The test writes nothing to ``QT_QPA_PLATFORM``: it makes sure the runner's ``QApplication``
+    already exists before it builds the harness, which is the condition under which the harness
+    refuses the write, and it asserts that refusal (``platform_applied`` false) so a later edit
+    cannot quietly steal the tier's plugin.  The harness does edit the shared application's sheet,
+    palette and font, so those are restored, and its net is taken back off -- a filter left on the
+    runner's app would arm ``WA_DontShowOnScreen`` for every suite after this one.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cap = _capture_instrument()
+
+    def setUp(self):
+        self.app = _app()
+        self.harness = None
+        self.saved_env = dict(os.environ)
+        self.saved_theme = (self.app.styleSheet(), self.app.palette(), self.app.font())
+        self.outdir = os.path.join(
+            _PKG_ROOT, "cache", "arp_tipshoot", "tier-%d" % os.getpid())
+        shutil.rmtree(self.outdir, ignore_errors=True)
+        os.makedirs(self.outdir)
+        self.addCleanup(self._cleanup)
+
+    def _cleanup(self):
+        if self.harness is not None:
+            self.harness.release()
+        sheet, palette, font = self.saved_theme
+        self.app.setStyleSheet(sheet)
+        self.app.setPalette(palette)
+        self.app.setFont(font)
+        _restore_environ(self.saved_env)
+        shutil.rmtree(self.outdir, ignore_errors=True)
+
+    def drive(self, rows):
+        """Run the mode through its own doors: its parser, its harness, its pass.
+
+        One width, so ``middle_width`` is that width and the tooltip pass actually runs.  473 is the
+        width the delivered panel geometry is quoted at (it yields a 437 px viewport over the 432 px
+        floor the panel derives for itself), and the row close-ups and popup passes stay off because
+        this case is about a label and every pass costs a relayout inside the tier's budget.
+        """
+        cap = self.cap
+        argv = ["--out", self.outdir, "--widths", "473", "--height", "780", "--tooltips"]
+        if rows:
+            argv += ["--tip-rows", ",".join(rows)]
+        args = cap.build_parser().parse_args(argv)
+        args.out = os.path.abspath(args.out)
+        self.harness = cap.Harness(args, argv)
+        widths = cap.parse_widths(args.widths)
+        middle = sorted(widths)[len(sorted(widths)) // 2]
+        run, _shots = self.harness.shoot_width(
+            middle, args.height, args.full, args.rows, args.popups, middle,
+            True, cap.parse_rows(args.tip_rows))
+        # The pass hides and deleteLater()s its tab and this suite never runs a loop, so the delete
+        # is flushed by hand -- the same door _destroy() uses for the same reason, or the panel would
+        # outlive the case that measured it.
+        self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+        self.assertEqual([], [s for s in self.harness.skips if s.startswith("REFUSED")],
+                         self.harness.skips)
+        block = run.get("tooltips") or {}
+        self.assertTrue(block, "the pass produced no tooltip block at all: %r" % sorted(run))
+        return run, block
+
+    def entry_of(self, block):
+        self.assertEqual(1, len(block["rows"]), block["rows"])
+        return block["rows"][0]
+
+    def test_one_named_row_produces_a_png_of_the_string_the_panel_handed(self):
+        run, block = self.drive([TIP_ROW])
+        entry = self.entry_of(block)
+        self.assertEqual(TIP_ROW, entry["key"], entry)
+        self.assertEqual("bool", entry["kind"], entry)
+        self.assertEqual("tip_enable.png", entry["file"], entry)
+        self.assertEqual(1, block["targets"], block["rows"])
+        self.assertEqual(1, block["painted"], entry)
+        self.assertEqual(0, block["unpainted"], entry)
+        self.assertTrue(block["captured"], block)
+        self.assertTrue(entry["painted"], "Qt painted an empty label")
+        self.assertTrue(entry["painted_is_handed"],
+                        "the label Qt rendered is not the string the panel handed it: %r vs %r"
+                        % (entry["painted"], entry["handed"]))
+        self.assertEqual(entry["handed_chars"], entry["painted_chars"], entry)
+        self.assertTrue(entry["control"], entry)
+        self.assertLessEqual(entry["show_requests"], 1,
+                             "the tooltip asked for a window more than once: %s" % entry)
+        self.assertEqual(0, entry["mapped_before_net"], entry)
+        self.assertEqual([473, 780], [run["width"], run["height"]], run)
+
+    def test_the_png_is_the_label_the_manifest_names(self):
+        """The file exists, sits in this run's own directory and is the box it claims to be.
+
+        Every claim here is a self-consistency claim, not a glyph claim, so it holds while the
+        platform has no font: a label that measured 4 px wide still has to be the 4 px that the
+        manifest wrote down, and a PNG written outside ``--out`` would be a leak of the same shape
+        as the one that puts a frame on the owner's monitor.
+        """
+        _run, block = self.drive([TIP_ROW])
+        entry = self.entry_of(block)
+        info = block["images"][entry["file"]]
+        path = info["file"]
+        self.assertTrue(os.path.isfile(path), path)
+        self.assertEqual(os.path.join(self.outdir, entry["file"]).replace("\\", "/"),
+                         path.replace("\\", "/"), "the file landed outside the run's own directory")
+        size = _painted_pixels(path)[1]
+        self.assertEqual(list(size), list(info["saved_px"]),
+                         "the manifest's saved size is not the file's size: %s vs %s"
+                         % (info["saved_px"], size))
+        self.assertEqual(list(size), list(entry["label_px"]),
+                         "the label measured %s and the file came out %s"
+                         % (entry["label_px"], size))
+        self.assertEqual(list(size), list(info["logical_px"]),
+                         "%s was saved at %s logical" % (entry["file"], info["logical_px"]))
+
+    def test_the_pass_paints_a_label_without_mapping_anything(self):
+        run, block = self.drive([TIP_ROW])
+        entry = self.entry_of(block)
+        self.assertTrue(block["net_installed"], "the pass ran with no never-map net on the app")
+        self.assertFalse(self.harness.platform_applied,
+                         "a hosted harness wrote QT_QPA_PLATFORM and the tier lost its plugin")
+        self.assertEqual(dict(self.saved_env), dict(os.environ),
+                         "the harness edited the environment the runner owns")
+        self.assertFalse(run["mapped"],
+                         "the panel's windowHandle().isVisible() read %r" % run["mapped"])
+        self.assertIs(False, entry["mapped"],
+                      "the tooltip's windowHandle().isVisible() read %r (handle: %s)"
+                      % (entry["mapped"], entry["has_handle"]))
+        self.assertFalse(entry["handle_screen"],
+                         "the tooltip's window belongs to a screen: %r" % entry["handle_screen"])
+        self.assertEqual(0, entry["mapped_before_net"], entry)
+        self.assertEqual(0, block["mapped_before_net"], block)
+        self.assertEqual(0, entry["windows_visible_at_grab"], entry)
+        self.assertEqual(0, block["windows_visible"], block)
+        self.assertEqual(0, block["mapped"], block)
+        self.assertLessEqual(set(entry["show_classes"]), set(["QRollEffect", "QTipLabel"]),
+                             "the tooltip arrived through a window class outside Qt's own: %s"
+                             % entry["show_classes"])
+        if entry["has_handle"]:
+            # The offscreen shape: the label got a platform window, so the only way it can still be
+            # unmapped is that something armed it before Qt built it -- the net did.
+            self.assertTrue(entry["armed_dont_show_on_screen"],
+                            "a tooltip window nobody armed: %s" % entry)
+        # The net's account, in the form both plugins satisfy: every window the tooltip machinery
+        # asked for was caught, and it asked for at most one per label.  Native reads 8 painted /
+        # 8 Show / 8 trips; offscreen reads 8 / 0 / 0, because its plugin never posts the request.
+        self.assertEqual(1, block["painted"], block)
+        self.assertEqual(block["show_requests"], block["never_map_caught_added"], block)
+        self.assertLessEqual(block["never_map_caught_added"], block["painted"], block)
+        self.assertEqual(block["never_map_caught_before"] + block["never_map_caught_added"],
+                         block["never_map_caught_after"], block)
+        self.assertEqual(self.harness.guard.caught, block["never_map_caught_after"],
+                         "the block's arithmetic is not the net's counter")
+        self.assertIn(entry["guard_caught_at"] - block["never_map_caught_before"], (0, 1), entry)
+
+    def test_a_row_that_hands_no_tooltip_is_refused_not_improvised(self):
+        """A miss says it missed: the mode may not fall back to reading ``widget.toolTip()`` back."""
+        _run, block = self.drive(["no-such-parameter"])
+        self.assertEqual(0, block["targets"], block["rows"])
+        self.assertEqual(0, block["painted"], block)
+        self.assertEqual(0, block["unpainted"], "a target appeared that no row was")
+        self.assertFalse(block["captured"], block)
+        self.assertFalse(block["pass"], block)
+        self.assertEqual({}, block["images"], block)
+        self.assertIsNone(block["longest"], block)
+        self.assertEqual(0, block["never_map_caught_added"], block)
+        self.assertTrue([s for s in self.harness.skips if "no panel row named" in s],
+                        "the miss was not announced: %s" % self.harness.skips)
+
+    def test_the_default_set_covers_one_row_of_each_shape(self):
+        """No ``--tip-rows``: one bool, one float, one count, one mode, one colour, one direction.
+
+        Those are the six ways this panel can put a sentence in front of Qt, and the set is asked of
+        the panel rather than written as six keys -- which row is "the first float" is a property of
+        the table, and a list of names here would quietly keep shooting the same six after the panel
+        gained a shape.
+        """
+        _run, block = self.drive([])
+        cap = self.cap
+        self.assertEqual(len(cap.KIND_TAGS), block["targets"], block["rows"])
+        self.assertEqual(len(cap.KIND_TAGS), block["painted"], block["rows"])
+        kinds = [row["kind"] for row in block["rows"]]
+        self.assertEqual(sorted(kind for kind, _tag in cap.KIND_TAGS), sorted(kinds), kinds)
+        self.assertEqual(len(set(kinds)), len(kinds), "one shape was shot twice: %s" % kinds)
+        names = sorted(block["images"])
+        self.assertEqual(sorted(cap.TIP_PREFIX + cap.tip_slug(r["key"]) + ".png"
+                                for r in block["rows"]), names, names)
+        for name in names:
+            self.assertTrue(os.path.isfile(block["images"][name]["file"]), name)
+        # The mode's ceiling arithmetic, which must not be decoration behind a skipped gate.
+        limit = block["limits"]["params.HINT_LIMIT"]
+        self.assertEqual(80, limit, block["limits"])
+        self.assertEqual(80, block["limits"]["arp_strings.TIP_LIMIT"], block["limits"])
+        for row in block["rows"]:
+            self.assertEqual(row["painted_chars"] > limit, bool(row["over_limit"]), row["key"])
+        self.assertEqual(sum(1 for row in block["rows"] if row["over_limit"]),
+                         block["over_limit"], block["rows"])
+        self.assertEqual(bool(block["painted"]) and not block["over_limit"],
+                         bool(block["within_limit"]), block)
+        longest = max(row["painted_chars"] for row in block["rows"])
+        self.assertEqual(longest, block["longest"]["painted_chars"], block["longest"])
+
+    def test_the_painted_string_sits_inside_the_ceiling(self):
+        """The 80 characters of 10.113, measured on the label rather than on the widget property."""
+        _run, block = self.drive([])
+        limit = block["limits"]["params.HINT_LIMIT"]
+        self.assertEqual(80, limit, "10.113 fixes the ceiling at 80")
+        self.assertGreater(block["painted"], 0, block["rows"])
+        over = ["%s: %d chars, %r" % (row["key"], row["painted_chars"], row["painted"][:60])
+                for row in block["rows"] if row["painted_chars"] > limit]
+        self.assertEqual([], over, "painted tooltips over the ceiling:" + os.linesep + os.linesep.join(over))
+        self.assertEqual(0, block["over_limit"], block)
+        self.assertTrue(block["within_limit"], block)
+        self.assertTrue(block["pass"], block)
+
+    def test_the_png_carries_glyphs_and_not_a_flat_box(self):
+        """The pixels are ink: the tool's own sample plus a second colour count over the bytes."""
+        _require_real_face(self)
+        _run, block = self.drive([TIP_ROW])
+        entry = self.entry_of(block)
+        info = block["images"][entry["file"]]
+        path = info["file"]
+        self.assertGreater(os.path.getsize(path), 512, "a PNG this size is a header and nothing else")
+        self.assertFalse(entry["blank"], entry)
+        self.assertGreater(entry["ink_samples"], 200, entry)
+        self.assertGreater(entry["ink_fraction"], 0.01, entry)
+        self.assertGreater(entry["colours"], 2, entry)
+        colours, size = _painted_pixels(path)
+        self.assertGreater(colours, 2, "%s carries %d colours, size %s" % (path, colours, size))
+        self.assertGreater(size[0], 32, size)
+        self.assertGreater(size[1], 8, size)
+        self.assertFalse(entry["text_cut"], entry)
+        self.assertTrue(entry["label_wider_than_text"],
+                        "the label is narrower than the text it painted: %s" % entry)
 
 if __name__ == "__main__":
     unittest.main()
