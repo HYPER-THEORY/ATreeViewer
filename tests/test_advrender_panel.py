@@ -4075,9 +4075,9 @@ class TestTheNameColumnHoldsItsWords(_PanelCase):
     def test_the_column_holds_the_ceiling_it_allows(self):
         """Column and character ceiling are sized against each other, and not by luck.
 
-        The shipped 148 px column holds :data:`params.LABEL_LIMIT` characters at the measured
-        worst ratio with 2.8 px to spare, and the 150 px the geometry lanes are landing holds it
-        with 4.8.  A column cut to 118 px -- the number :data:`params.LABEL_LIMIT`'s own comment
+        The shipped 150 px column holds :data:`params.LABEL_LIMIT` characters at the measured
+        worst ratio with 4.8 px to spare.  A column cut to 118 px -- the number
+        :data:`params.LABEL_LIMIT`'s own comment
         in ``render/advrender/params.py`` names, which the shipped panel has never matched --
         holds only 17 characters, so the master row would be cut mid-glyph, and this says so.
         """

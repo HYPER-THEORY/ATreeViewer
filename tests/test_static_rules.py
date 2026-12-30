@@ -3496,10 +3496,9 @@ class ArpPanelHygieneTest(unittest.TestCase):
         if not self._restyle_landed():
             self._await_restyle(
                 "no-prose-in-a-panel clause",
-                "advanced_render.py:210 declares INERT_NOTES (two entries, 137 and 120 "
-                "characters) and :273 declares MASTER_OFF_NOTE (246 characters, two "
-                "sentences), and the built panel's four note labels hold 137+120+246+0 "
-                "characters of prose")
+                "advanced_render.py then declared INERT_NOTES (two entries, 137 and 120 "
+                "characters) and MASTER_OFF_NOTE (246 characters, two sentences), and the "
+                "built panel's four note labels held 137+120+246+0 characters of prose")
         constants = _constants(self.PANEL)
         leftover = sorted(name for name in ("INERT_NOTES", "MASTER_OFF_NOTE")
                           if name in constants)
@@ -3552,9 +3551,9 @@ class ArpPanelHygieneTest(unittest.TestCase):
             self._await_restyle(
                 "80 character tooltip ceiling",
                 "118 of the 189 tooltips a built panel carries are longer than 80 characters, "
-                "the longest 318, because :843 copies params.py's description through "
-                "_single_line's own 200 character default and :564 then prepends a gate "
-                "sentence to it")
+                "the longest 318, because the panel copied params.py's description through "
+                "_single_line's own 200 character default and _marked_tip then prepended a "
+                "gate sentence to it")
         if not _qt_live():
             self.skipTest("PySide6 is not importable on this tree")
         from atreeviewer.ui import arp_strings

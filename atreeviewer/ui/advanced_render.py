@@ -196,8 +196,9 @@ What the panel prints, and how far (CONTRACT.md 10.113, owner dev6's module, dev
     string reaches Qt with a tooltip that bypassed the ceiling.
 
     A row's sentence is ``params.ArpParam.hint``, not ``params.ArpParam.description``.  The table
-    already splits the two and says why at ``params.py:112``: the hint is the UI string, bounded by
-    ``HINT_LIMIT`` because it is read while the pointer stays put, and "the measurement rationale
+    already splits the two and says why in the ``HINT_LIMIT`` comment of ``params.py``: the hint
+    is the UI string, bounded by ``HINT_LIMIT`` because it is read while the pointer stays put, and
+    "the measurement rationale
     lives in ``description``, which no widget prints".  Copying the description was the defect --
     47 of the 50 shipped descriptions are past 80 characters, ``vis.cells`` by 2817, and the panel
     printed them through a 200-character hard cut that could land mid-word.  Measured on a built
@@ -313,14 +314,13 @@ ROW_VPAD = (ROW_H - ROW_BAND_H) // 2
 ROW_INDENT = (arp_sections.BAR_W + arp_sections.MARK_EDGE + arp_sections.LEVEL_STEP
               + arp_sections.MARK_W + arp_sections.MARK_GAP)
 MARK_PX = 14
-#: The one left edge every description on this panel is written from.  A row's name column used to
-#: sit at whatever the row's own ``QHBoxLayout`` margins happened to be, which is how a panel drifts
-#: out of column: one row adds a leading margin, the next inherits a spacing, and the left edge stops
-#: being a fact about the panel.  One constant, read by every row, is what makes it one again, and
-#: :meth:`AdvancedRenderTab._add_row` pairs it with an explicit ``Qt.AlignLeft | Qt.AlignVCenter`` on
-#: a band exactly :data:`ROW_H` tall, so the 50 descriptions share an edge and a baseline as well as a
-#: column.  ``tests/test_advrender_panel.py`` measures the built panel rather than trusting this.
-LEFT_EDGE = 0
+# A row's name column used to sit at whatever the row's own ``QHBoxLayout`` margins happened to
+# be, which is how a panel drifts out of column: one row adds a leading margin, the next inherits
+# a spacing, and the left edge stops being a fact about the panel.  No constant pins it -- what
+# pins it is :meth:`AdvancedRenderTab._add_row` pairing an explicit ``Qt.AlignLeft |
+# Qt.AlignVCenter`` with a band exactly :data:`ROW_H` tall, so the 50 descriptions share an edge
+# and a baseline as well as a column.  ``tests/test_advrender_panel.py`` measures the built panel
+# rather than trusting any constant here.
 #: A colour picker's chip is a value readout, so it takes the mark's box and no more.
 SWATCH_PX = 16
 #: Direction components are edited as plain numbers.  ``params`` refuses a zero vector and
@@ -1716,14 +1716,6 @@ class AdvancedRenderTab(QWidget):
         _FOLD_MEMORY[tuple(key)] = state
         return self.section_is_open(key)
 
-    def toggle_section(self, key: Tuple[str, ...]) -> bool:
-        """Fold or unfold one block the way a press on its heading would; the new state comes back."""
-        block = self._sections.get(tuple(key))
-        if block is None:
-            return False
-        block["header"].toggle()
-        return self.section_is_open(key)
-
     def open_row_blocks(self, name: str) -> bool:
         """Unfold every block ``name``'s row is behind, outermost first.
 
@@ -2497,10 +2489,13 @@ class AdvancedRenderTab(QWidget):
         the only one it offers -- so a row that demands more than the viewport paints into does not
         get a bar to reach it with: it is amputated at the panel edge and nothing reports the loss.
         Measured on this tree with the shipped sheet at DPR 1.0, the widest row of the fifty asks
-        614 px (``light.dir``) while the whole tab answers ``minimumSizeHint`` 48 px: a scroll area
-        reports its own chrome and never what it holds, so the demand is invisible to everything that
-        asks the panel how wide it must be -- a dock, a splitter, ``tools/arp_ui_shot.py``.  That
-        silence is the reported defect, and CONTRACT.md 10.116 is the ruling that closes it.
+        432 px and the body's own ``minimumSizeHint`` answers the same; this method puts 444 px of
+        floor on the scroll area (the body plus its 12 px vertical bar), and the dock that holds the
+        panel lands at 468 px once its own 24 px of margins are added.  Before the floor existed the
+        whole tab answered a ``minimumSizeHint`` of 48 px: a scroll area reports its own chrome and
+        never what it holds, so the demand was invisible to everything that asks the panel how wide
+        it must be -- a dock, a splitter, ``tools/arp_ui_shot.py``.  That silence was the reported
+        defect, and CONTRACT.md 10.116 is the ruling that closed it.
 
         The number is read off the widgets rather than written in here.  It is the body's own
         ``minimumSizeHint`` -- the widest row the panel holds at this moment, plus whichever note

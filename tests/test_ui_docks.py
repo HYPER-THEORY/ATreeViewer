@@ -1944,8 +1944,8 @@ class TestMainWindow(unittest.TestCase):
         self.assertTrue(self.window.render_menu_state()["selection_highlight"],
                         "render_menu_state lost selection_highlight after checking")
 
-        # The refresh trap (main_window.py:608-612): refreshing the menu must not repaint the
-        # UI check to something that disagrees with the tab's real state.
+        # The refresh trap in ``MainWindow.refresh_render_menu``: refreshing the menu must not
+        # repaint the UI check to something that disagrees with the tab's real state.
         self.window.refresh_render_menu()
         self.assertEqual(
             bool(self.window.action_highlight_selection.isChecked()),
