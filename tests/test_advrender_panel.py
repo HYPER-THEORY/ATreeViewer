@@ -3388,5 +3388,563 @@ class TestChurnRestoresTheRenderSide(_LiveArpCase):
         self.assertQuietQt()
 
 
+# ---------------------------------------------------------------------------
+# defects 2 and 3: the name column, measured on a panel that is laid out
+# ---------------------------------------------------------------------------
+
+#: What one character of a row label can cost, in the app font, at the width a label reaches.
+#: Measured on the native plugin with the sheet applied (Segoe UI, resolved pixel size 12) over
+#: the shipped table's labels of twelve characters or more, which is the regime where a column
+#: can actually run out: "Ground Shadow" is the worst ratio at 85 px across 13 characters,
+#: "VSM Max Variance" 98 across 16, and the row that sets :data:`params.LABEL_LIMIT` --
+#: "Enable Advanced Render" -- is 131 px across 22, i.e. 5.95.  6.6 is that family of ratios with
+#: the slack kept.  It is a ceiling and not a reading of the string a case holds, because the
+#: ``offscreen`` plugin a tier runs on loads no font database at all: there
+#: "MMMMMMMMMMMMMMMMMMMMMM" and "iiiiiiiiiiiiiiiiiiiiii" both answer 264 for 22 characters, so a
+#: tier cannot ask Qt how wide a glyph is and must not pretend it did.  The pixel claim lives in
+#: :meth:`TestTheNameColumnHoldsItsWords.test_every_label_fits_the_column_it_is_given`, which
+#: names the two numbers that say the face is degenerate instead of passing on a fake one.
+PX_PER_CHAR_CEILING = 6.6
+
+#: What the panel is *asked* for: the viewport of the 360 px window the complaint was written
+#: against -- the window less the dock's own margins less the theme's 12 px scrollbar, the trio
+#: 324 / 384 / 437 that ``tools/arp_ui_shot.py`` re-reads for 360 / 420 / 473.  It stopped being
+#: the narrowest viewport the product can reach when ruling 10.116 landed: the panel now derives
+#: a floor from the rows it holds (``AdvancedRenderTab.row_floor_width``, which is the body's own
+#: ``minimumSizeHint`` beside the frame and the vertical bar) and is refused a width under it, so
+#: an ask of 324 answers 432 under the native plugin and 557 under the headless one on this tree.
+#: Those two numbers are what one run measured, not what a case believes: :meth:`setUp` reads the
+#: floor off the panel and proves it is a floor by asking for less and being refused again.  The
+#: arithmetic half of the claims below keeps 324 as their bound anyway, because a string that fits
+#: 324 fits the floor, and that is the direction the owner's complaint points.
+NARROWEST_VIEWPORT = 324
+
+#: How tall a panel the cases lay out: no row is scrolled away at this height, so a label's
+#: geometry is the geometry a person gets rather than the one a clipped viewport leaves.
+PANEL_H = 780
+
+
+#: A row's own geometry, read off the panel rather than copied from it: the reset mark's box is
+#: ``MARK_PX + 8`` (:meth:`atreeviewer.ui.advanced_render.AdvancedRenderTab._make_reset`) and the
+#: row layout's spacing is ``SPACING // 2``, paid twice between the three columns.
+RESET_BOX_W = advanced_render.MARK_PX + 8
+ROW_GAP_W = advanced_render.theme.SPACING // 2
+#: What a heading has to leave for the row count that rides its right edge: two digits at the
+#: widest digit ratio the shipped headings show (``GTAO`` is 30 px over 4 characters) plus the
+#: gap the strip keeps in front of them.
+COUNT_ROOM_W = 2 * 8 + advanced_render.theme.SPACING
+
+
+def _font_widths_are_measurable() -> bool:
+    """Whether this process can ask Qt how wide a word is, or only how many characters it holds.
+
+    A readiness probe has to be a measurement and not a name: ``QGuiApplication.fontDatabase()``
+    reporting zero families is the fact contract 10.114 records, but the fact this file cares about
+    is that a degenerate face answers the *same* width for every 22-character string, so an
+    assertion written against it is either vacuous or wrong depending on the string.  Asking "M"
+    against "i" settles it directly -- a real face separates them by far more than a factor of two
+    (Segoe UI at 12 px: 253 against 73) while the fallback cannot separate them at all (264 against
+    264) -- and it cannot be satisfied by a word in a docstring or by an import that never runs.
+    """
+    from PySide6.QtGui import QFont, QFontMetrics
+
+    app = QApplication.instance()
+    if app is None:
+        return False
+    fm = QFontMetrics(QFont(app.font()))
+    wide = fm.horizontalAdvance("MMMMMMMMMMMMMMMMMMMMMM")
+    narrow = fm.horizontalAdvance("iiiiiiiiiiiiiiiiiiiiii")
+    return wide > 0 and narrow > 0 and wide > 2 * narrow
+
+
+def _absolute_x(widget, ancestor) -> int:
+    """``widget``'s left edge inside ``ancestor``'s frame, in logical pixels.
+
+    Needed because the panel's name labels live in a row host and its headings live in the body
+    widget, so a bare ``x()`` compares two different coordinate systems and a column can be ragged
+    while every label reads ``x == 0``.
+    """
+    from PySide6.QtCore import QPoint
+
+    return int(widget.mapTo(ancestor, QPoint(0, 0)).x())
+
+
+def _heading_text(widget) -> str:
+    """The words a heading strip prints, whether it is a label or a self-painting header."""
+    text = getattr(widget, "title", None)
+    if callable(text):
+        return str(text())
+    return str(widget.text())
+
+
+def _heading_indent(widget) -> int:
+    """How far a heading's ink starts right of the widget's own edge.
+
+    A plain ``QLabel`` prints at its edge.  ``arp_sections.SectionHeader`` does not: it spends an
+    accent bar, a fold mark and one nesting step before the first glyph, and none of that air is
+    negotiable at the row pitch, so a heading's width budget has to be measured from where its ink
+    actually begins.  Read off the module's own constants for that case.
+    """
+    level = getattr(widget, "level", None)
+    if not callable(level):
+        return 0
+    from atreeviewer.ui import arp_sections
+
+    step = (arp_sections.LEVEL_STEP
+            if str(level()) == arp_sections.SUBSECTION_LEVEL else 0)
+    return (arp_sections.BAR_W + arp_sections.MARK_EDGE + step
+            + arp_sections.MARK_W + arp_sections.MARK_GAP)
+
+
+def _last_ink_column(widget) -> int:
+    """The right-most column of ``widget`` that carries ink, in logical pixels, or -1.
+
+    Ink is anything that differs from the widget's own dominant colour -- its field -- because a
+    stylesheet-painted label sits on a colour this process chose, and a hard-cut glyph string is
+    exactly the case where a hand-written expected colour would be wrong.  This is what tells a
+    cut from an ellipsis: a string the box could not fit leaves ink in the final column, and a
+    string Qt elided stops short of it with three dots.
+    """
+    pix = widget.grab()
+    img = pix.toImage()
+    width, height = img.width(), img.height()
+    if width == 0 or height == 0:
+        return -1
+    counts: dict = {}
+    for y in range(height):
+        for x in range(width):
+            value = int(img.pixel(x, y))
+            counts[value] = counts.get(value, 0) + 1
+    if not counts:
+        return -1
+    field = max(counts, key=lambda k: counts[k])
+    for x in range(width - 1, -1, -1):
+        for y in range(height):
+            if int(img.pixel(x, y)) != field:
+                ratio = float(pix.devicePixelRatio()) or 1.0
+                return int(round(x / ratio))
+    return -1
+
+
+class TestTheNameColumnHoldsItsWords(_PanelCase):
+    """The complaint is "the left text is clipped", so the claim is about the left column.
+
+    Every case reads a panel laid out at the narrowest width the product can actually reach, which
+    is what :meth:`setUp` measures rather than what it is told: the complaint was written against
+    the 360 px window and its :data:`NARROWEST_VIEWPORT` of 324, and ruling 10.116 raised the
+    panel's own floor above that, so on this tree the tightest shipped shape is the body's
+    ``minimumSizeHint`` -- 432 px of viewport under the native plugin, 557 under the headless one,
+    read live and corroborated by asking for less and being refused.  A label column is only proven
+    where it is tightest, and the tightest thing in it is the row that sets
+    :data:`params.LABEL_LIMIT`: "Enable Advanced Render", 22 characters, 131 px of Segoe UI 12
+    against a column of :data:`advanced_render.ROW_LABEL_W` px.  Measured on the native plugin at
+    360 / 420 / 473, expanded and folded, the whole shipped table leaves at least 17 px of its
+    column free, no label elides, and no label's ink reaches the edge; the same run is reproducible
+    with ``py -3.11 tools/arp_ui_shot.py --widths 360,420,473 --full --rows --popups``.
+
+    What the cases refuse, in order:
+
+    * a row printing anything other than the table's own label -- the panel is a view, and a
+      widget whose text was trimmed on the way in is the *other* clipping bug, the one no column
+      width repairs, because the box is wide enough and the words are already gone;
+    * a label longer than the ceiling the column is sized for, which is the shape of the owner's
+      instruction: simplify the words rather than widen the lane;
+    * a column narrowed to buy room for something else, which is how fixing one row's overflow
+      would clip every label on the panel;
+    * a name column that is not one clean vertical edge, the second half of the complaint, and
+      the one a per-row layout produces silently;
+    * a reset mark paid for out of the label column, and a heading whose line runs off the dock.
+
+    The panel is shown with ``WA_DontShowOnScreen`` set *before* ``show()``, so no case here can
+    put a frame on a monitor (contract 10.114) while still getting a real layout, real geometry
+    and real ``grab()`` pixels.
+    """
+
+    def setUp(self) -> None:
+        _PanelCase.setUp(self)
+        app = _app()
+        theme_module = advanced_render.theme
+        saved = (app.styleSheet(), app.palette(), app.font())
+        theme_module.apply_theme(app)
+        self.addCleanup(self._restore_theme, app, saved)
+
+        self.tab = AdvancedRenderTab(controller=None)
+        self.addCleanup(self._drop_tab, self.tab)
+        self.tab.setAttribute(Qt.WA_DontShowOnScreen, True)
+        self.tab.resize(NARROWEST_VIEWPORT, PANEL_H)
+        self.tab.show()
+        self.viewport = self._settle()
+        # The floor is a claim about a refusal, so it is tested as one: ask for a width the panel
+        # cannot have and read the same viewport back.  Anything else -- a literal 324, a literal
+        # 432, a number copied from a screenshot -- is a width this tree may or may not ship, and
+        # measuring the column at a width looser than the panel's own is how a clipping gate starts
+        # passing on a bug.  The third clause is the same claim from the other side: the viewport a
+        # person is given is the body's demand, so nothing here is measured outside the lane.
+        self.demand = int(self.tab.host.minimumSizeHint().width())
+        self.tab.resize(1, PANEL_H)
+        refused = self._settle()
+        self.assertEqual(
+            self.viewport, refused,
+            "an ask of %d and an ask of 1 gave %d and %d px of viewport, so the panel was not at "
+            "the tightest shape it ships when it was measured and every width claim in this case "
+            "describes a shape nobody can be shown"
+            % (NARROWEST_VIEWPORT, self.viewport, refused))
+        self.assertEqual(
+            self.demand, self.viewport,
+            "the laid-out viewport is %d px while the body inside it demands %d, so this case is "
+            "measuring a panel looser than its own floor"
+            % (self.viewport, self.demand))
+        # ...and the two declared minimums the panel answers with, so that "the floor" is the sum of
+        # the chrome the widgets own rather than a width this file happened to catch it at.
+        self.assertEqual(
+            (int(self.tab.minimumSizeHint().width()), int(self.tab.scroll.minimumWidth())),
+            (int(self.tab.width()), int(self.tab.scroll.width())),
+            "the tab declares a minimum of %d and stands at %d, the scroll area declares %d and "
+            "stands at %d: a panel above its own declared minimum is a panel measured loose"
+            % (int(self.tab.minimumSizeHint().width()), int(self.tab.width()),
+               int(self.tab.scroll.minimumWidth()), int(self.tab.scroll.width())))
+        self.col = int(advanced_render.ROW_LABEL_W)
+        # The bound a *string* is held to: the narrower of the shipped floor and the viewport the
+        # complaint named.  Taking the min is what keeps the old bite -- words that fit 324 fit any
+        # floor above it -- while letting the bound tighten on its own if the floor ever comes back
+        # down under 10.116's weight.
+        self.limit = min(self.viewport, NARROWEST_VIEWPORT)
+        self.labels = [row.name_label for _name, row in self._rows()]
+
+    def _settle(self, rounds: int = 8) -> int:
+        """Pump until the panel stops re-deriving its width, and hand back the viewport width.
+
+        Ruling 10.116's floor is recomputed from an event filter on the body, and a filter runs
+        ahead of the layout it was posted for, so a resize can be answered by the *previous*
+        minimum for a beat or two.  This gate measured in that beat: the same suite on the same
+        commit reported one failure once and two the next, because a case that read a stale
+        viewport also read a stale lane.  A width is accepted only when it has stopped moving and
+        agrees with what the body says it needs, twice in a row.
+        """
+        last = None
+        for _ in range(rounds):
+            _pump(3)
+            now = int(self.tab.scroll.viewport().width())
+            if now == last and now == int(self.tab.host.minimumSizeHint().width()):
+                return now
+            last = now
+        return int(self.tab.scroll.viewport().width())
+
+    @staticmethod
+    def _restore_theme(app, saved) -> None:
+        sheet, palette, font = saved
+        app.setStyleSheet(sheet)
+        app.setPalette(palette)
+        app.setFont(font)
+
+    @staticmethod
+    def _drop_tab(tab) -> None:
+        tab.hide()
+        tab.deleteLater()
+        _pump(2)
+
+    def _rows(self):
+        """``(key, row)`` for every row the panel built, in table order, that has a name column."""
+        for name in self.tab.parameter_names():
+            row = self.tab._rows[name]
+            if row.name_label is not None:
+                yield name, row
+
+    def _headings(self):
+        """``(ink_x, widget, text)`` for every heading strip, in the viewport's frame.
+
+        Both shapes a heading has ever taken on this panel are collected the same way -- by the
+        ``arpHeading_`` object name, which :class:`atreeviewer.ui.arp_sections.SectionHeader` says
+        it kept from the retired labels for exactly this lookup -- so the case does not go quiet
+        when the strip replaces the label.
+        """
+        viewport = self.tab.scroll.viewport()
+        out = []
+        for widget in [self.tab] + list(self.tab.findChildren(QWidget)):
+            if not str(widget.objectName() or "").startswith("arpHeading_"):
+                continue
+            out.append((_absolute_x(widget, viewport) + _heading_indent(widget),
+                        widget, _heading_text(widget)))
+        out.sort(key=lambda item: (item[1].y(), item[2]))
+        return out
+
+    def _edge_x(self, widget) -> int:
+        """A widget's left edge in the scroll viewport's frame, so siblings and children compare."""
+        return _absolute_x(widget, self.tab.scroll.viewport())
+
+    @staticmethod
+    def _lane(row) -> list:
+        """What the row's own layout places beside the name, in the row's frame.
+
+        Not :meth:`advanced_render._Row.widgets`, which flattens the row *and* the component boxes
+        nested inside its composite field.  A colour row's three cells live in the field, so their
+        ``x()`` is relative to the field: reading the lane from that list subtracts ``44 + 150`` from
+        a cell's ``x`` of 1 and reports the controls of ``ground.color`` starting 193 px *left* of
+        the name column -- the ``-193`` this gate carried here, which was never a clipped row,
+        because the same pixels read back a swatch sitting well right of its label with a gap of
+        three.  A row layout's items are its direct children and one coordinate system, and they
+        include the direction row's swatch-width spacer, which ``widgets()`` does not track and
+        which is the only reason that row's lane starts on the same x as every other row's.
+        """
+        layout = row.host.layout()
+        out = []
+        for index in range(int(layout.count())):
+            widget = layout.itemAt(index).widget()
+            if widget is None or widget is row.name_label or widget is row.reset:
+                continue
+            out.append(widget)
+        return out
+
+    # -------------------------------------------------------------- the strings
+    def test_a_row_prints_the_tables_own_label_verbatim(self):
+        """No pre-clipped text: what the widget holds is what ``params`` answered.
+
+        The panel builds the name column from ``spec.label`` and nothing else (see
+        :meth:`atreeviewer.ui.advanced_render.AdvancedRenderTab._add_row`), so a label arriving
+        shorter than the table's is a string cut upstream, and a label arriving longer is a suffix
+        the panel invented -- "Enable Advanced Render (master)" is 31 characters and no gate on
+        the table would ever see it.  Measured on the shipped table: all 50 rows answer equal, at
+        every width and in both fold states.
+        """
+        self.assertTrue(self.labels, "the panel built no name columns")
+        for name, row in self._rows():
+            self.assertEqual(params.spec(name).label, row.name_label.text(),
+                             "row %s prints something other than the table's label" % name)
+        self.assertQuietQt()
+
+    def test_no_label_is_longer_than_the_ceiling_the_column_is_sized_for(self):
+        """The ceiling is the column's, so it is read off the built widget and not off the table.
+
+        ``params`` bounds its own labels; this bounds what the panel *hands Qt*, which is the
+        claim that matters, because a panel that grew a suffix keeps every table-side gate green
+        while running off its column.  At :data:`PX_PER_CHAR_CEILING` a 22-character label costs
+        146 px and the column is :data:`advanced_render.ROW_LABEL_W`, while a 23rd character is
+        152 px -- outside it, which is the arithmetic the owner's "simplify, do not widen" answers.
+        """
+        for name, row in self._rows():
+            text = row.name_label.text()
+            self.assertLessEqual(
+                len(text), params.LABEL_LIMIT,
+                "row %s prints %d characters, over params.LABEL_LIMIT = %d: %r"
+                % (name, len(text), params.LABEL_LIMIT, text))
+            self.assertLessEqual(
+                len(text) * PX_PER_CHAR_CEILING, float(self.col),
+                "row %s prints %r, which is %.0f px at the app font's worst measured ratio and "
+                "does not fit a %d px column"
+                % (name, text, len(text) * PX_PER_CHAR_CEILING, self.col))
+        self.assertQuietQt()
+
+    def test_the_column_holds_the_ceiling_it_allows(self):
+        """Column and character ceiling are sized against each other, and not by luck.
+
+        The shipped 148 px column holds :data:`params.LABEL_LIMIT` characters at the measured
+        worst ratio with 2.8 px to spare, and the 150 px the geometry lanes are landing holds it
+        with 4.8.  A column cut to 118 px -- the number :data:`params.LABEL_LIMIT`'s own comment
+        in ``render/advrender/params.py`` names, which the shipped panel has never matched --
+        holds only 17 characters, so the master row would be cut mid-glyph, and this says so.
+        """
+        need = params.LABEL_LIMIT * PX_PER_CHAR_CEILING
+        self.assertGreaterEqual(
+            float(self.col), need,
+            "ROW_LABEL_W %d cannot hold params.LABEL_LIMIT %d characters at %.1f px each "
+            "(needs %.1f): the name column was narrowed to buy room elsewhere"
+            % (self.col, params.LABEL_LIMIT, PX_PER_CHAR_CEILING, need))
+        self.assertQuietQt()
+
+    # ------------------------------------------------------------- the geometry
+    def test_the_name_column_is_one_clean_vertical_edge(self):
+        """Every label starts at one x, is one width, and the lane after it starts once.
+
+        The owner counted this with the clipping: a column ragged on either edge is the same
+        visual defect arriving at a different row.  A layout that let each row size its own label
+        would pass every length assertion above and still print a zigzag, so the claim is about the
+        boxes as laid out -- one left edge across rows *and* headings, one width, and one control
+        lane start -- measured in the viewport's frame, because a label's own ``x`` is relative to
+        whichever row host Qt put it in.  The lane comes from :meth:`_lane` for the same reason
+        turned the other way: a composite field's component boxes are positioned by their field, and
+        subtracting a column edge from a cell's ``x`` inside that field is the ``-193`` this case
+        reported here, which was a coordinate system and not a clipped row.
+        """
+        self.assertTrue(self.labels, "the panel built no name columns")
+        edges = sorted({self._edge_x(label) for label in self.labels})
+        self.assertEqual([edges[0]], edges, "name columns do not share a left edge: %r" % edges)
+        widths = sorted({int(label.width()) for label in self.labels})
+        self.assertEqual([self.col], widths, "name columns are not one width: %r" % widths)
+
+        lane = set()
+        for name, row in self._rows():
+            rest = self._lane(row)
+            self.assertTrue(rest, "row %s has no control beside its name" % name)
+            lane.add(min(self._edge_x(w) for w in rest))
+            gap = min(int(w.x()) for w in rest) - (int(row.name_label.x()) + self.col)
+            self.assertEqual(ROW_GAP_W, gap,
+                             "row %s starts its controls %d px off the name column, not one gap "
+                             "of %d" % (name, gap, ROW_GAP_W))
+        self.assertEqual(1, len(lane),
+                         "the control lane does not start at one x across the panel: %r"
+                         % sorted(lane))
+
+        heads = self._headings()
+        self.assertTrue(heads, "the panel printed no headings to align with")
+        # A heading strip is not a label at the column: it spends an accent bar, a fold mark and --
+        # for the seven algorithm blocks -- one nesting step before its first glyph, and the shipped
+        # design puts that step *between* the section and its subsections.  So the same claim the
+        # labels are held to, spelled where the strip actually lands: a subsection's ink on the name
+        # column's own edge, a section's ink exactly one LEVEL_STEP left of it, and no third edge.
+        # Dev1 wrote this as one edge because every heading was a bare QLabel at x 0 then; the strip
+        # is what changed, and a case that still expected one edge would be a case about a widget
+        # this panel no longer builds.
+        step = int(arp_sections.LEVEL_STEP)
+        edges_seen = sorted({int(left) for left, _w, _t in heads})
+        self.assertEqual(sorted({edges[0] - step, edges[0]}), edges_seen,
+                         "heading ink does not sit on the name column and one nesting step out of "
+                         "it: %r against a column at %r with a step of %d"
+                         % (edges_seen, edges, step))
+        for left, widget, text in heads:
+            level = getattr(widget, "level", None)
+            nested = callable(level) and str(level()) == arp_sections.SUBSECTION_LEVEL
+            want = edges[0] if nested else edges[0] - step
+            self.assertEqual(
+                want, int(left),
+                "heading %r (%s) prints its ink at %d, %d px off the name column edge at %d"
+                % (text, "subsection" if nested else "section", left, int(left) - edges[0],
+                   edges[0]))
+        self.assertQuietQt()
+
+    def test_the_reset_column_is_not_bought_from_the_name_column(self):
+        """Label + lane + reset fit the viewport, and every reset keeps its whole box.
+
+        This is the trade the briefing asked not to be made: a row that must fit the shipped
+        viewport has :data:`advanced_render.ROW_LABEL_W` px of name, one gap, the control, one gap
+        and :data:`RESET_BOX_W` px of reset.  The mark half is read off each widget rather than
+        from a constant, so a row whose mark was shrunk to pay for a wider column is named instead
+        of averaged away.  The fit half is held to :attr:`limit`, the tighter of the measured floor
+        and the 324 px the complaint named: the three cost 178 px on this panel, and the rows no
+        longer overflow the frame the way they did before ruling 10.116 -- the panel is refused the
+        width that overflowed -- which is why a reset box has to be read off the laid-out widget
+        here rather than inferred from a viewport nobody is ever shown.
+        """
+        need = self.col + 2 * ROW_GAP_W + RESET_BOX_W
+        self.assertLessEqual(
+            need, self.limit,
+            "a %d px name column plus a %d px reset box needs %d px against a bound of %d (the "
+            "panel's own floor is %d, the narrowest viewport the complaint named is %d)"
+            % (self.col, RESET_BOX_W, need, self.limit, self.viewport, NARROWEST_VIEWPORT))
+        seen = 0
+        for name, row in self._rows():
+            reset = row.reset
+            self.assertIsNotNone(reset, "row %s has no reset mark at all" % name)
+            seen += 1
+            self.assertGreaterEqual(
+                int(reset.width()), int(reset.minimumSizeHint().width()),
+                "row %s bought name width by squeezing its reset mark" % name)
+            self.assertGreaterEqual(
+                int(reset.width()), RESET_BOX_W,
+                "row %s lost reset width: %d px against a box of %d"
+                % (name, reset.width(), RESET_BOX_W))
+        self.assertEqual(len(self.tab.parameter_names()), seen, "a row is missing from the panel")
+        self.assertQuietQt()
+
+    def test_every_heading_fits_the_narrowest_viewport(self):
+        """A heading is the one text that may not lose its tail, because nothing repeats it.
+
+        The panel prints eleven -- the four blocks of SPEC.md 8 and the seven algorithms folded
+        under "Render Settings" -- and :meth:`atreeviewer.ui.arp_sections.SectionHeader.paintEvent`
+        is the one place in this panel that *does* elide, so a heading over its line is marked out
+        of existence rather than merely unreadable.  The claim is against the laid-out viewport and
+        not against the body -- since ruling 10.116 the two are the same width at the floor, which
+        is what the first assertion below says, because before it the body ran to 614 px and a
+        heading measured against that was a heading nobody was shown -- and against :attr:`limit`,
+        the tighter of that floor and the 324 px the complaint named, so that a strip which now
+        happens to have more room cannot be forgiven words that would not have fitted the shape the
+        owner was looking at.
+        """
+        heads = self._headings()
+        self.assertEqual(11, len(heads),
+                         "the panel printed %d headings, not the eleven it is built from: %r"
+                         % (len(heads), [t for _x, _w, t in heads]))
+        for left, widget, text in heads:
+            self.assertEqual(
+                self.viewport, int(widget.width()),
+                "heading %r is laid out %d px wide inside a %d px viewport, so what fits it is not "
+                "what a person is shown" % (text, widget.width(), self.viewport))
+            # No character ceiling is asserted here and none is owed: :data:`params.LABEL_LIMIT`
+            # bounds a *row* label, which has to fit the column, while a heading owns the whole
+            # line.  "Anti-Aliasing and Tone Mapping" is 30 characters against a row's 22
+            # and is still the correct wording, so the claim a heading is held to is the width of
+            # the viewport it is drawn in -- which is the next assertion, and which it passes at
+            # 264 px of ink plus the count against the 324 px bound.
+            self.assertLessEqual(
+                float(left) + len(text) * PX_PER_CHAR_CEILING + COUNT_ROOM_W, float(self.limit),
+                "heading %r (%d characters from x=%d) plus its count does not fit a %d px "
+                "viewport at %.1f px per character (the panel's measured floor is %d)"
+                % (text, len(text), left, self.limit, PX_PER_CHAR_CEILING, self.viewport))
+        self.assertQuietQt()
+
+    # --------------------------------------------------------------- the pixels
+    def test_every_label_fits_the_column_it_is_given(self):
+        """The honest version: ask Qt for the advance, the elision, and the painted ink.
+
+        Arithmetic says a string fits; this says the widget was given the room and took it.  Four
+        doors, all on the laid-out panel: ``fontMetrics().horizontalAdvance`` against the label's
+        own contents rect, ``QFontMetrics.elidedText`` returning the string unchanged (a label that
+        *would* elide at its width is a label that is cut -- Qt is never asked to elide here,
+        because ``QLabel`` hard-cuts and paints no mark, which is why the mid-glyph cut is what a
+        too-narrow column actually produces), ``minimumSizeHint`` against the width the layout
+        gave, and the last inky column of the label's own ``grab()``.
+
+        It runs where a glyph width means something.  On the plugin a tier uses the face is a
+        fixed-pitch fallback -- every 22-character string measures 264 px there, so the master row
+        would "fail" at 148 while being 17 px short of the real cut -- and a gate that skipped
+        silently would be a gate nobody ever runs.  So the refusal carries the two numbers that
+        prove it, and the structural cases above are the ones the tier is held by.  Under the
+        native plugin the same case is the one that would catch a cut no arithmetic predicted: a
+        word like "VVVVVVVVVVVVVVVVVVVVVV" or a bold weight a fallback maps onto a wider face.
+        """
+        from PySide6.QtGui import QFontMetrics
+
+        fm = QFontMetrics(QApplication.instance().font())
+        if not _font_widths_are_measurable():
+            self.skipTest(
+                "this process resolves every character to one width (22 x M = %d, 22 x i = %d), "
+                "so a pixel claim here would be arithmetic wearing Qt's clothes: the shipped "
+                "worst case is 'Enable Advanced Render' at 131 px in a %d px column and the "
+                "fallback reads it as 264.  Read the same panel on the native plugin with "
+                "py -3.11 tools/arp_ui_shot.py --widths 360,420,473 --full --rows"
+                % (fm.horizontalAdvance("MMMMMMMMMMMMMMMMMMMMMM"),
+                   fm.horizontalAdvance("iiiiiiiiiiiiiiiiiiiiii"), self.col))
+        worst = None
+        for name, row in self._rows():
+            label = row.name_label
+            text = label.text()
+            metrics = label.fontMetrics()
+            advance = int(metrics.horizontalAdvance(text))
+            room = int(label.contentsRect().width())
+            margin = room - advance
+            if worst is None or margin < worst[1]:
+                worst = (name, margin, advance, text)
+            self.assertLessEqual(
+                advance, room,
+                "row %s: %r is %d px and the column gives %d" % (name, text, advance, room))
+            self.assertEqual(
+                text, str(metrics.elidedText(text, Qt.ElideRight, max(1, room))),
+                "row %s: %r elides inside %d px to %r"
+                % (name, text, room, str(metrics.elidedText(text, Qt.ElideRight, room))))
+            self.assertLessEqual(
+                int(label.minimumSizeHint().width()), int(label.width()),
+                "row %s: the label wants %d px and was given %d"
+                % (name, label.minimumSizeHint().width(), label.width()))
+            ink = _last_ink_column(label)
+            self.assertLess(
+                ink, int(label.width()) - 1,
+                "row %s: ink reaches column %d of a %d px box -- the words are cut at the edge "
+                "with no mark to say so" % (name, ink, label.width()))
+        self.assertIsNotNone(worst)
+        self.assertGreaterEqual(
+            worst[1], 0, "the tightest label %r (%s) is %d px over its column"
+            % (worst[3], worst[0], -worst[1]))
+        self.assertQuietQt()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
