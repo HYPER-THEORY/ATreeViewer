@@ -93,6 +93,9 @@ __all__ = [
     "SCRATCH_STRIDE",
     "INSTANCE_BYTES",
     "CULL_BLOCK",
+    "SCAN_BLOCK",
+    "CELL_SKIP_EXTENT_HIGH",
+    "CELL_SKIP_EXTENT_LOW",
     "CELL_INDICES",
     "CELL_TRIANGLES",
     "CELL_CORNERS",
@@ -178,10 +181,17 @@ ARP_GROUND_ID = GROUND_PLANE_ID
 
 # ---------------------------------------------------------------- the sub texel cell cull
 #
-#: The block width ``arp_vis_cull.wgsl``'s ``ARP_CULL_BLOCK`` dispatches and scans with. One
-#: workgroup walks 64 boxes of one row, so a row whose box count is not a multiple of it
+#: The block width ``arp_vis_cull.wgsl``'s ``ARP_CULL_BLOCK`` dispatches with. One workgroup
+#: walks 64 boxes of one table record, so a record whose box count is not a multiple of it
 #: wastes the tail of one block and nothing else.
 CULL_BLOCK = 64
+#: The scan dispatch's width, ``arp_vis_cull.wgsl``'s ``ARP_SCAN_BLOCK``: one workgroup of
+#: this many lanes turns the per block counts into the exclusive prefix, striping the block
+#: list one stripe per lane. dev5d raised it from the first cut's 64, which had inherited
+#: ``CULL_BLOCK``'s width and striped the reference frame's 36,509 real blocks 571 per lane;
+#: 256 is wgpu's default ``maxComputeInvocationsPerWorkgroup`` and stripes them 143. The
+#: visibility tests pin the host and shader constants equal.
+SCAN_BLOCK = 256
 #: What one voxel box costs the merged streams: ``voxel.INDICES_PER_VOXEL`` index slots, twelve
 #: primitives, eight corner records. The cull offers a row only when its range divides by the
 #: first, which is what makes ``cell`` a box number rather than a fraction of one.
@@ -192,7 +202,10 @@ CELL_CORNERS = 8
 #: four ``u32`` lanes of the ``draw_indirect`` arguments the same dispatch counts up.
 CELL_RECORD_BYTES = 8
 CELL_ARGS_BYTES = 16
-#: Bytes of one ``ArpCellRow`` (row, cells, first_cell, blocks) in the table the dispatch reads.
+#: Bytes of one ``ArpCellRow`` (row, cells, first_cell, block) in the table the dispatch
+#: reads. dev5d: one record per REAL block -- the fourth lane is which ``CULL_BLOCK`` box
+#: block OF ITS ROW this record walks, not a grid dimension -- so the table and the 1D
+#: dispatch grid are the same length and no record names a block of padding.
 CELL_ROW_BYTES = 16
 #: The largest box list this will stage for one draw set. The list is sized for every box
 #: surviving, which is the honest worst case, so a pile large enough to want more than this
@@ -200,9 +213,37 @@ CELL_ROW_BYTES = 16
 #: cost, and a form that had to fail rather than over-run an instance list would be trading a
 #: millisecond for a hole in the tree.
 CELL_CAPACITY_BYTES = 96 << 20
-#: ``limits.maxComputeWorkgroupsPerDimension``, which bounds both halves of the dispatch grid:
-#: one workgroup per row of the table and one per ``CULL_BLOCK`` boxes of a row.
+#: ``limits.maxComputeWorkgroupsPerDimension``, which bounds the cull's dispatch grid. dev5d:
+#: the grid is 1D now, one workgroup per record of the per block table, so one bound covers
+#: every dispatch that walks the table; the bases dispatch is one workgroup whatever the size.
 CELL_WORKGROUP_LIMIT = 65535
+
+
+#: dev5d's adaptive skip: the two framing extents the skip policy decides between, as a
+#: hysteresis pair. The extent is the subject's screen box longer side over the viewport
+#: side, the same number ``PictureHarness.fit_subject`` fits and reports. Measured on the
+#: certified instrument (voxel arm, LOD0, 1280x720, quiet card): at extent 0.374 (the
+#: acceptance pose) the corner test keeps 8.4% of the boxes and the frame is 0.80 ms CHEAPER
+#: with the cull; at extent 0.761 (fill 0.80) it keeps 34.0% and the frame is 0.34 ms
+#: dearer; at extent 0.962 (fill 0.98) it keeps 71.6% and the frame is 1.44 ms dearer -- the
+#: survivor list the cull compacts is then 60.2M index slots, and the cell raster prices
+#: slots dearer than the indexed loops at that density. The cull pays while the camera is
+#: far and loses once the canopy fills the screen, and the crossover sits between the
+#: measured points. The policy: skip the cull's three dispatches for a frame when the
+#: previous decision was to run and the extent reaches ``CELL_SKIP_EXTENT_HIGH``; resume
+#: when the previous decision was to skip and the extent falls under
+#: ``CELL_SKIP_EXTENT_LOW``. Both lines sit in the measured gap between the poses the cull
+#: demonstrably pays at and the ones it demonstrably loses at, and the gap between them is
+#: wider than any measured framing, so a camera hovering near the boundary holds one
+#: decision instead of flip flopping -- a policy the frame's geometry decides, never a
+#: history of timings, so the same framing always answers the same way. Skipping is safe on
+#: pixels by the cull's own conservativeness: the cull drops only boxes that provably write
+#: nothing, so the indexed loops drawing what the cull would have kept produces the same
+#: picture (the documented tie class apart) and costs the OFF framing's time. When the
+#: estimate cannot be formed -- no rect for a row, no viewport -- the decision fails safe to
+#: RUNNING the cull, the shipped default.
+CELL_SKIP_EXTENT_HIGH = 0.65
+CELL_SKIP_EXTENT_LOW = 0.58
 
 
 class ArpRasterError(RuntimeError):
@@ -287,15 +328,16 @@ def _plane_words(values: Sequence[float]) -> bytes:
 
 
 def _cell_row_payload(entries: Sequence[Tuple[Any, Any, Any, Any]]) -> bytes:
-    """One ``CELL_ROW_BYTES`` record per offered row: row, boxes, first box, blocks.
+    """One ``CELL_ROW_BYTES`` record per offered BLOCK: row, boxes, first box, block.
 
     The tight four u32 packing ``arp_vis_cull.wgsl``'s ``ArpCellRow`` reads, and the same order
     the shader's field list states. ``row`` is a row of ``arp_draws`` -- the number a texel
     stores and the shading pass resolves -- and never a group, an instance or a placement index,
     which is the property that keeps the ids of the other two forms identical to this one's.
-    ``blocks`` is the dispatch grid's y size, the same for every row, so the shader's flat
-    block slot ``row * blocks + block.y`` is one function the host and the two gather
-    dispatches both evaluate.
+    ``block`` is the record's own ordinal within its row, so the dispatch's
+    ``block * CULL_BLOCK + lane`` names the boxes this record walks and the 1D dispatch grid is
+    the table itself: one function, evaluated by the host's record count and the shader's
+    arithmetic alike.
     """
     rows = list(entries)
     out = bytearray(CELL_ROW_BYTES * len(rows))
@@ -738,9 +780,10 @@ class ArpVisibilityStage(_RasterStage):
         self._lane_payload: Optional[bytes] = None
         # The sub texel cell form: the cull dispatches, the one indirect draw they feed, and the
         # per draw set bookkeeping that ties them to this table. ``_cell_entries`` is the
-        # ``ArpCellRow`` list (row, boxes, first box, blocks) for the rows the cull can walk,
-        # ``_cell_row_set`` is its row numbers -- which the other two rasters must NOT draw --
-        # and ``_cell_grid`` is the ``(rows, blocks)`` dispatch. ``_cells_off`` latches the
+        # ``ArpCellRow`` list (row, boxes, first box, block) -- one record per CULL_BLOCK box
+        # block of an offered row -- ``_cell_row_set`` is the row numbers the other two rasters
+        # must NOT draw, ``_cell_row_count`` is how many distinct rows that is, and
+        # ``_cell_grid`` is the 1D dispatch (table records, 1). ``_cells_off`` latches the
         # whole form out, the way ``_primitive_index = False`` latches the indexed one out, when
         # a build is refused; a device that has never been asked is the ``_cell_pipelines``
         # being empty with that flag still false.
@@ -769,6 +812,7 @@ class ArpVisibilityStage(_RasterStage):
         self._scan_group: Any = None
         self._cell_entries: Tuple[Any, ...] = ()
         self._cell_row_set: Any = frozenset()
+        self._cell_row_count: int = 0
         self._cell_grid: Tuple[int, int] = (0, 0)
         # task-arp6b's per draw set loop plan (``_vis_plan``) is NOT landed here: the
         # grouping form below already memoises the per frame products into
@@ -777,6 +821,10 @@ class ArpVisibilityStage(_RasterStage):
         # grouped form does not perform per frame any more. The plan cache stays a drop
         # candidate pending the post-merge CPU re-measure; if it re-lands its key must
         # name the form (merged/cell/non-indexed), not only the set.
+        # dev5d's adaptive skip: the latched skip decision and the last extent the decision
+        # was made from, both per stage and documented at CELL_SKIP_EXTENT_HIGH above.
+        self._cell_skip = False
+        self._cell_skip_extent: Optional[float] = None
 
     # ------------------------------------------------------------------ interface
     def ensure(self, ctx: Any) -> None:
@@ -846,6 +894,7 @@ class ArpVisibilityStage(_RasterStage):
         self._cell_scratch_buffer = None
         self._cell_entries = ()
         self._cell_row_set = frozenset()
+        self._cell_row_count = 0
         self._cell_grid = (0, 0)
 
     def _wants_primitive_index(self) -> bool:
@@ -1113,14 +1162,21 @@ class ArpVisibilityStage(_RasterStage):
     def _cell_offer(self, records: Sequence[Any]) -> Tuple[Any, ...]:
         """The ``ArpCellRow`` table for one draw set: structural questions only.
 
-        A row is listed with the boxes its own range holds and the box its range starts at,
-        which is all the dispatch needs to walk it; the grid is sized for the longest row, so a
-        short row's tail threads read the count and return, and the waste is under one workgroup
-        per row.
+        dev5d: a row is offered once per ``CULL_BLOCK`` box block it holds, and every record
+        names the row, the row's whole box range, the box the range starts at and WHICH block
+        of that row this record is. The first cut offered one record per row and launched a
+        ``(rows, blocks of the longest row)`` grid, so the reference frame launched 105,120
+        workgroups of which about 36,500 named boxes that exist -- the other two thirds were
+        records for blocks of padding, whose threads read the count, returned, and whose
+        counts, bases and scratch slots were sized, dispatched and scanned anyway. The per
+        block table is pad free: the dispatch grid is 1D and IS the table, one workgroup per
+        block that owns boxes, and the waste is the tail of one block per row and nothing
+        else. ``cell`` is ``block * CULL_BLOCK + lane`` and the guard ``cell >= cells`` keeps
+        only that tail.
 
-        Nothing here touches the device, which is what lets ``_build_resources`` ask it before it
-        compiles the form: a mesh only table, or a scaffold whose rows are six slots long, gets no
-        compute pipeline and no note, because there was never a box for one to walk.
+        Nothing here touches the device, which is what lets ``_build_resources`` ask it before
+        it compiles the form: a mesh only table, or a scaffold whose rows are six slots long,
+        gets no compute pipeline and no note, because there was never a box for one to walk.
         """
         offered = []
         for index, record in enumerate(records):
@@ -1137,22 +1193,24 @@ class ArpVisibilityStage(_RasterStage):
                 "instance list, over the %d byte ceiling, so the grouped indexed raster keeps "
                 "these rows" % (boxes, boxes * CELL_RECORD_BYTES, CELL_CAPACITY_BYTES))
             return ()
-        rows = len(offered)
-        blocks = max((int(entry[1]) + CULL_BLOCK - 1) // CULL_BLOCK for entry in offered)
-        if rows > CELL_WORKGROUP_LIMIT or blocks > CELL_WORKGROUP_LIMIT:
-            self._counters["cell_grid_refused"] = rows * blocks
+        blocks = sum((int(entry[1]) + CULL_BLOCK - 1) // CULL_BLOCK for entry in offered)
+        if blocks > CELL_WORKGROUP_LIMIT:
+            self._counters["cell_grid_refused"] = blocks
             self._note(
-                "sub texel cell cull skipped for this draw set: a %d by %d workgroup grid is "
-                "over the %d per dimension compute limit, so the grouped indexed raster keeps "
-                "these rows" % (rows, blocks, CELL_WORKGROUP_LIMIT))
+                "sub texel cell cull skipped for this draw set: %d box blocks are over the %d "
+                "per dimension compute limit, so the grouped indexed raster keeps these rows"
+                % (blocks, CELL_WORKGROUP_LIMIT))
             return ()
-        self._cell_grid = (rows, blocks)
-        # The fourth lane of every row is the dispatch grid's y size, the same number for
-        # every row: ``arp_vis_cull.wgsl`` names a block's flat slot ``row * blocks +
-        # block.y``, and a per row blocks value there would make two rows name the same slot.
-        # The bases and gather dispatches are sized (rows, blocks) and read the lane back,
-        # so the host and the shader agree on the flat indexing from one number.
-        return tuple(entry + (blocks,) for entry in offered)
+        self._cell_grid = (blocks, 1)
+        # The first three lanes repeat the row's range on every record of the row (the
+        # dispatch reads them per record and the packing stays positional four u32), and the
+        # fourth is the block ordinal within the row -- the number that makes ``cell`` name
+        # the boxes this record owns and no other record walks.
+        table = []
+        for index, row_boxes, first_box in offered:
+            for block in range((int(row_boxes) + CULL_BLOCK - 1) // CULL_BLOCK):
+                table.append((index, row_boxes, first_box, block))
+        return tuple(table)
 
     def _ensure_cells(self) -> None:
         """Compile the cull dispatches and the cell raster, or quietly stop asking for either.
@@ -1299,6 +1357,7 @@ class ArpVisibilityStage(_RasterStage):
         self._cells_off = True
         self._cell_entries = ()
         self._cell_row_set = frozenset()
+        self._cell_row_count = 0
         self._cell_grid = (0, 0)
         self._scan_group = None
         for name in ("cell_pipelines", "cell_compute_pipelines", "cell_dispatches"):
@@ -1334,7 +1393,14 @@ class ArpVisibilityStage(_RasterStage):
         """
         if not entries:
             return
-        boxes = sum(int(entry[1]) for entry in entries)
+        # The list is sized for every box the table offers. The table is per BLOCK now, so a
+        # row's box count rides on every record of that row and a flat sum would multiply it
+        # by the row's block count; one entry per distinct row is the honest count, and the
+        # records of a row all carry the same range by construction.
+        row_boxes: Dict[int, int] = {}
+        for entry in entries:
+            row_boxes[int(entry[0])] = int(entry[1])
+        boxes = sum(row_boxes.values())
         # COPY_SRC is on this buffer so the survivor count is READABLE, not because the frame
         # reads it: lane 1 is the number the draw submits, and a header or a report that quotes
         # it without being able to copy it out is a quote nobody can check -- which is exactly
@@ -1398,13 +1464,108 @@ class ArpVisibilityStage(_RasterStage):
         ))
         self._cell_entries = entries
         self._cell_row_set = frozenset(int(entry[0]) for entry in entries)
-        self._counters["cell_rows"] = len(entries)
+        # dev5d: ``cell_rows`` keeps its meaning across the per block table -- the count of
+        # ``arp_draws`` rows the cull took over -- while ``cell_blocks`` is the table's own
+        # length, one record per real block, which is now also the dispatch grid's size.
+        self._cell_row_count = len(row_boxes)
+        self._counters["cell_rows"] = self._cell_row_count
         self._counters["cell_boxes"] = boxes
-        self._counters["cell_blocks"] = blocks
+        self._counters["cell_blocks"] = len(entries)
         self._counters["cell_args_bytes"] = args.size
         self._counters["cell_list_bytes"] = boxes_buf.size
         self._counters["cell_rows_bytes"] = rows.size
         self._counters["cell_scratch_bytes"] = scratch.size
+
+    def _decide_cell_skip(self, draws: Any, records: Sequence[Any], ctx: Any,
+                          width: int, height: int) -> None:
+        """dev5d's adaptive skip: whether this frame runs the corner test at all.
+
+        The estimate is the framing extent of the rows the cell table owns -- the union of
+        their screen rects (the same memoised ``screen_rect`` the scissor and the off screen
+        cull read), its longer side over the shorter viewport side, the number
+        ``PictureHarness.fit_subject`` fits and reports. That is a CPU answer the frame's own
+        camera already paid for: the rects are memoised per camera revision, so a steady
+        camera costs a dict lookup per row and a moving one costs the projection the other
+        per row culls were doing anyway. The policy and its measured justification are
+        documented at ``CELL_SKIP_EXTENT_HIGH``; in brief, the cull pays while the subject is
+        small on screen and loses once the canopy fills it, the two thresholds sit in the
+        measured gap between those regimes, and the hysteresis gap between them is what keeps
+        the decision from flip flopping frame to frame.
+
+        Determinism: the decision is a pure function of the frame's geometry and of the
+        latched decision -- the same framing always answers the same way, no timing history
+        is read, and the latch only ever moves across the two documented lines. Failure mode:
+        any row the rect table cannot name, or a viewport it cannot size, latches the decision
+        back to RUNNING the cull -- the shipped default and the pixel-proven path. The extent
+        is counted in ``cell_extent_milli`` (extent times 1000, summed over frames) and the
+        skips in ``cell_skips``, so a report can quote both without a readback; the engage and
+        release transitions are said out loud once each through ``_note``.
+        """
+        if not self._cell_entries or self._cell_args_buffer is None:
+            self._cell_skip = False
+            self._cell_skip_extent = None
+            return
+        rect_of = getattr(draws, "screen_rect", None)
+        extent = None
+        if rect_of is not None and width > 0 and height > 0:
+            x0 = y0 = None
+            x1 = y1 = None
+            for row in sorted(self._cell_row_set):
+                try:
+                    rect = rect_of(row, ctx)
+                except Exception:
+                    rect = None
+                if rect is None:
+                    # No opinion for one row means the union is not known, and a policy that
+                    # guessed from a partial union could skip a frame the cull would have
+                    # paid for. Doubt resolves towards running the cull.
+                    extent = None
+                    break
+                rx0, ry0, rw, rh = int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])
+                if rw <= 0 or rh <= 0:
+                    # A row with no area contributes nothing to the union, by the same rule
+                    # ``_off_screen`` uses: an empty rect is a row that covers no texel.
+                    continue
+                if x0 is None:
+                    x0, y0, x1, y1 = rx0, ry0, rx0 + rw, ry0 + rh
+                else:
+                    x0 = min(x0, rx0)
+                    y0 = min(y0, ry0)
+                    x1 = max(x1, rx0 + rw)
+                    y1 = max(y1, ry0 + rh)
+            else:
+                if x0 is not None:
+                    extent = max((x1 - x0) / float(width), (y1 - y0) / float(height))
+        self._cell_skip_extent = extent
+        self._counters["cell_extent_milli"] = (
+            self._counters.get("cell_extent_milli", 0)
+            + (int(round(extent * 1000)) if extent is not None else 0))
+        if extent is None:
+            if self._cell_skip:
+                self._cell_skip = False
+                self._note("sub texel cell cull resumed: the framing estimate is unavailable, "
+                           "the corner test runs again")
+            return
+        was = self._cell_skip
+        if was:
+            if extent < CELL_SKIP_EXTENT_LOW:
+                self._cell_skip = False
+        else:
+            if extent >= CELL_SKIP_EXTENT_HIGH:
+                self._cell_skip = True
+        if self._cell_skip != was:
+            if self._cell_skip:
+                self._note(
+                    "sub texel cell cull skipped at framing extent %.3f (over the %.2f skip "
+                    "line): the survivor list would cover most of the screen, the corner "
+                    "test cannot pay its keep there, and the indexed loops draw these rows "
+                    "until the extent falls under %.2f"
+                    % (extent, CELL_SKIP_EXTENT_HIGH, CELL_SKIP_EXTENT_LOW))
+            else:
+                self._note(
+                    "sub texel cell cull resumed at framing extent %.3f (under the %.2f "
+                    "resume line): the subject is small on screen again and the corner test "
+                    "pays for itself" % (extent, CELL_SKIP_EXTENT_LOW))
 
     def _encode_cull(self, encoder: Any) -> bool:
         """Dispatch the box cull ahead of the visibility pass; ``False`` when there is none.
@@ -1416,7 +1577,9 @@ class ArpVisibilityStage(_RasterStage):
         within one pass are ordered and their storage writes visible to the next dispatch, so
         the pass is all the synchronisation the chain needs; the pass itself is ordered before
         the render pass by where it is encoded, which is what makes the read of the list by
-        ``arp_vis_cells`` safe without help from here.
+        ``arp_vis_cells`` safe without help from here. The first and third dispatches run over
+        the 1D per block table -- dev5d's pad free grid, one workgroup per block that owns
+        boxes -- and the middle one is a single workgroup whatever the table holds.
 
         The instance count lane is CLEARED here -- ``clear_buffer`` on bytes [4, 8) of the
         argument block, the only lane the GPU owns -- so a dispatch that never runs draws
@@ -1424,8 +1587,22 @@ class ArpVisibilityStage(_RasterStage):
         dispatch with a value that is a function of this frame's counts alone. Clear plus
         overwrite is redundant and cheap, and it is what makes a dead pass fail the frame
         instead of silently resubmitting stale geometry.
+
+        ``False`` also comes back when dev5d's adaptive skip latched on for this frame
+        (``_decide_cell_skip``): nothing is encoded, no clear runs, and the table's rows
+        return to the indexed loops. Skipping changes time and never pixels -- the cull only
+        ever drops boxes that write nothing -- so the skip's risk budget is the OFF framing's
+        millisecond cost, not a picture difference.
         """
         if not self._cell_entries or self._cell_args_buffer is None:
+            return False
+        if self._cell_skip:
+            # dev5d's adaptive skip: the framing decision in ``_decide_cell_skip`` said the
+            # corner test cannot pay for itself at this extent, so nothing is encoded this
+            # frame and the rows the table owns go back to the indexed loops through the
+            # empty ``cells`` set ``_draw_rows``/``_draw_groups`` read. No clear either: the
+            # argument block's count lane is only read by the draw this frame is not making.
+            self._counters["cell_skips"] = self._counters.get("cell_skips", 0) + 1
             return False
         started = time.perf_counter()
         try:
@@ -1434,17 +1611,17 @@ class ArpVisibilityStage(_RasterStage):
             encoder.clear_buffer(self._cell_args_buffer, 4, 4)
             compute = encoder.begin_compute_pass(label="arp_vis_cull")
             try:
-                rows_n, blocks_n = self._cell_grid
+                blocks_n = self._cell_grid[0]
                 compute.set_pipeline(self._cull_pipeline)
                 compute.set_bind_group(0, self._empty_group())
                 compute.set_bind_group(1, self._cull_group)
-                compute.dispatch_workgroups(rows_n, blocks_n, 1)
+                compute.dispatch_workgroups(blocks_n, 1, 1)
                 compute.set_pipeline(self._bases_pipeline)
                 compute.set_bind_group(0, self._scan_group)
                 compute.dispatch_workgroups(1, 1, 1)
                 compute.set_pipeline(self._compact_pipeline)
                 compute.set_bind_group(0, self._scan_group)
-                compute.dispatch_workgroups(rows_n, blocks_n, 1)
+                compute.dispatch_workgroups(blocks_n, 1, 1)
             finally:
                 compute.end()
         except Exception as exc:
@@ -1471,7 +1648,10 @@ class ArpVisibilityStage(_RasterStage):
         render_pass.set_bind_group(0, self._cell_group0)
         render_pass.draw_indirect(self._cell_args_buffer, 0)
         self._counters["cell_calls"] = self._counters.get("cell_calls", 0) + 1
-        return len(self._cell_entries)
+        # The distinct ``arp_draws`` rows the one call carries -- the per block table holds
+        # one record per block of a row, and the count the caller publishes is rows, not
+        # blocks.
+        return self._cell_row_count
 
     # ------------------------------------------------------------- the placement grouping
     @classmethod
@@ -1766,6 +1946,7 @@ class ArpVisibilityStage(_RasterStage):
         # ``_disable_indexed`` performs.
         self._cell_entries = ()
         self._cell_row_set = frozenset()
+        self._cell_row_count = 0
         if self._cells_wanted:
             entries = self._cell_offer(records)
             if entries:
@@ -1785,6 +1966,10 @@ class ArpVisibilityStage(_RasterStage):
                     _block(getattr(ctx, "camera", None), CAMERA_BYTES, "ArpCamera"))
         draws = self._draw_set(ctx)
         records = self._records(draws)
+        # dev5d's adaptive skip decides BEFORE the cull is asked, from this frame's own
+        # camera and rects, so the skip and the run are two shapes of the same frame and the
+        # decision never reads a timing history.
+        self._decide_cell_skip(draws, records, ctx, width, height)
         # The box cull runs ahead of the pass, in its own compute pass, because the list it
         # writes is what the cell draw reads. Nothing is encoded when the form is off, and
         # nothing below changes shape when it is: the two rasters keep their own order.
@@ -1895,7 +2080,9 @@ class ArpVisibilityStage(_RasterStage):
         # ``if group is not bound_material``, and it starts from ``standby`` there for the
         # same reason this one starts from ``None``.
         bound_pipeline = None
-        cells = self._cell_row_set
+        # dev5d: when the adaptive skip latched on for this frame, the cell draw is not
+        # encoded and every row goes back through here -- the empty set skips nothing.
+        cells = frozenset() if self._cell_skip else self._cell_row_set
         for index, record in enumerate(records):
             if index in cells:
                 # The box cull drew this row with its one indirect call. This loop is the form a
@@ -1987,7 +2174,9 @@ class ArpVisibilityStage(_RasterStage):
         # rasterised twice. They stay in the placement groups -- which are built from the payload
         # they share with nothing -- and a group whose every row was taken over simply does not
         # issue a call, which is what keeps the group lanes and the placement list consistent.
-        cells = self._cell_row_set
+        # dev5d: when the adaptive skip latched on, the cell draw is not encoded this frame and
+        # the empty set hands every group back to the indexed loops.
+        cells = frozenset() if self._cell_skip else self._cell_row_set
         for index, record in enumerate(records):
             count = int(getattr(record, "index_count", 0) or 0)
             if count <= 0:
