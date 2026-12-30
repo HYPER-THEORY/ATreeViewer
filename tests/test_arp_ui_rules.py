@@ -10,7 +10,7 @@ them).  This file is the part of that order a machine can hold: every rule becom
 assertion, so a fix cannot quietly walk back, and the agents rewriting the panel get a
 checklist they can run against their own branch.
 
-Nine groups, one class each
+Ten groups: the nine rules, one class each, plus the capture-parking premise underneath them
 
 ``RowWidthDemandTest`` -- rule 1
     A row may not demand more width than the panel is ever going to hand it.  The threshold
@@ -56,6 +56,13 @@ Nine groups, one class each
     pinned, because the lower-case spelling is the ``arp`` grammar, the ABI encoding and the
     bytes already inside saved sessions.  Nothing here may be read as a licence to uppercase
     a value.
+
+``CaptureParkingTest`` -- the premise under rules 1, 2, 7 and 8
+    Not a review rule but the condition that lets their numbers be quoted at all: CONTRACT.md
+    10.114 forbids a measuring window over the owner's working screen, and this box's two
+    screens differ in density (primary 1.75, secondary 1.0).  The probe parks every top-level it
+    shows, records the screen *and* that screen's DPR, and the gate checks the record instead of
+    trusting the call that asked for the move.
 
 Why the live half runs in a child process
     Most of these rules are claims about laid-out pixels, so they need a real
@@ -104,7 +111,8 @@ README_PATH = os.path.join(ROOT, "README.md")
 
 #: The width the Advanced Render viewport is handed at the app's real usable minimum,
 #: measured 2026-12-30 on this desktop (Windows 10.0.22631, PySide6 6.11.2, Qt 6.11.2,
-#: QT_QPA_PLATFORM=windows, style QStyleSheetStyle, DPR 1.75, Segoe UI 12 px from the sheet):
+#: QT_QPA_PLATFORM=windows, style QStyleSheetStyle, Segoe UI 12 px from the sheet) with the
+#: window parked per CONTRACT.md 10.114 on the secondary ``DELL U2412M`` at DPR 1.0:
 #: a ``MainWindow`` with all four tabs mounted in the shipped arrangement squeezes down to a
 #: 743 px window, the Advanced Render dock holds 650 px of it, ``dock_manager`` writes the
 #: scroll area a 626 px floor (the body's own 614 plus the 12 px vertical bar it promises),
@@ -112,16 +120,35 @@ README_PATH = os.path.join(ROOT, "README.md")
 #: widest row, ``light.dir``.  That number is this constant.  It is a ceiling, not an
 #: aspiration: a row asking for more than 614 either clips or widens the whole window, and
 #: those are the same defect with the complaint moved to the frame.
+#:
+#: Screen-invariance, checked 2026-12-30 because 10.114 makes a moved measurement and a changed
+#: panel look alike: the same ``MainWindow`` squeezed to its own minimum was measured on the
+#: primary ``DELL P2725QE`` (DPR 1.75) and then parked on the secondary ``DELL U2412M``
+#: (DPR 1.0).  All eleven logical numbers came back identical -- window 743, window minimum hint
+#: 743, dock 650, dock minimum hint 650, scroll floor 626, scroll minimum hint 24, viewport 614,
+#: body minimum hint 614, ``ROW_LABEL_W`` 148, 50 rows, 40 numeric fields -- as did the painted
+#: spin widths (110/116/123/129, axes 135/136/144), the widest label advance (``enable`` at
+#: 131 px) and the tooltip census (189 tooltips, 116 over the ceiling, longest 302, median 171).
+#: So no threshold below moved when the parking landed; what moved is only the record's honesty.
+#: The one place the screen does reach the arithmetic is a top-level moved *after* it was shown,
+#: which gains 8 px of client width -- see ``CaptureParkingTest``.
 MIN_VIEWPORT_W = 614
 #: The window's measured minimum at the same moment, kept so a failure can say what the
 #: panel costs the frame instead of leaving the reader to rebuild the arithmetic.
 MIN_WINDOW_W = 743
-#: The longest label the shortened parameter table ships.  Measured 2026-12-30 over all 50
-#: rows of ``params.ARP_PARAMS``: labels run 8 to 17 characters and three sit at the top
-#: (``GTAO Height Scale``, ``Contact Thickness``, ``Ambient Intensity``).  Pinned at the
+#: The longest label the shortened parameter table shipped: measured 2026-12-30 over the 50
+#: rows of ``params.ARP_PARAMS``, in-table labels ran 4 to 17 characters -- ``Size`` the
+#: shortest and ``Ambient Intensity`` the only one at the top, because the copy pass that
+#: landed the same day rewrote ``GTAO Height Scale`` to ``Height Scale`` and ``Contact
+#: Thickness`` to ``Thickness``.  Pinned at the
 #: measurement rather than above it -- a ceiling nobody is near is the ceiling that gets
-#: raised the first time it is in the way.  18 means reword the row, not widen the column,
-#: because widening the column is rule 1's defect arriving from the other side.
+#: raised the first time it is in the way, and 18 is meant to be a reworded row rather than a
+#: widened column, because widening the column is rule 1's defect arriving from the other side.
+#: The same copy pass put one row over it: ``enable`` reads
+#: "Enable Advanced Render" at 22 characters.  It is parked, not accepted -- measured at
+#: 131 px against the 148 px name column it does not clip, so the debt is the ceiling and not
+#: the layout, and the owner either rewords the master row or raises this constant with a
+#: ruling that says 22 is short.
 LABEL_LIMIT = 17
 #: A panel body is controls and headings (10.113 clause one), so the number of prose
 #: paragraphs it may stack under the rows is zero.  The two computed summary lines are not
@@ -144,6 +171,12 @@ SPIN_MIN_W = 96
 #: Panel widths the review was shot at: narrower than the panel wants, the width it was drawn
 #: at in the report, and a generous dock.  Used for the reachability half of rule 1.
 CRAMPED_WIDTHS = (300, 360, 420)
+#: Offset from the parked screen's own origin, mirrored from ``tools/arp_ui_shot.py`` so this
+#: suite and the screenshot instrument drop their windows in the same place.  CONTRACT.md
+#: 10.114 rule 2: a left-hand secondary has a negative ``x`` and that is the correct value, so
+#: the origin is never clamped to zero; the margin keeps the title bar on the screen.
+#: ``ScreenParkingTest`` pins this against the shipped tool rather than trusting the copy.
+PARK_MARGIN = 24
 #: Seconds one Qt child is allowed before the suite calls it dead.  A full probe costs about
 #: 2 s on this box, so this is a wall rather than a budget.
 PROBE_TIMEOUT_S = 180
@@ -163,11 +196,11 @@ KNOWN_PENDING = (
             "all 40 fields), so the boxes in the same column are painted 110, 116, 123, 129, "
             "135, 136 and 144 px wide depending on the row's decimals"),
     Pending(
-        gate="spin-arrow", key="panel:spin-arrow-painting", owner="dev3 / arp-ui-theme",
-        why="the sheet places QSpinBox::up-arrow and ::down-arrow in a 7x4 box and stops "
-            "delegating them there, and nothing paints them: icons.py has ThemedComboBox for "
-            "the combo glyph and no spin subclass at all, so the column draws as an empty "
-            "grey strip with a seam in it (seen in row_float.png, row_dir.png)"),
+        gate="spin-arrow", key="panel:spin-widget-not-routed", owner="dev7 / arp-ui-widgets",
+        why="icons.py now paints the pair (ThemedDoubleSpinBox, 1 paintEvent) but no product "
+            "file constructs it: all 40 live numeric boxes on the docked ARP panel report "
+            "_ARPSpinBox, which overrides wheelEvent only, so the arrow column on this panel is "
+            "still the empty 14 px strip the close-ups show -- route _make_double_spin to it"),
     Pending(
         gate="prose", key="prose:Channel selection does not apply here",
         owner="dev6 / arp-ui-prose",
@@ -187,21 +220,9 @@ KNOWN_PENDING = (
     Pending(
         gate="tooltip", key="panel:tooltip-ceiling", owner="dev6 / arp-ui-prose",
         why="the panel hands a control the parameter's description rather than its hint: on a "
-            "live docked panel 117 of 189 tooltips run past params.HINT_LIMIT of 80, longest "
-            "302 chars and median 164, because _single_line defaults to a 200 char cut and "
+            "live docked panel 116 of 189 tooltips run past params.HINT_LIMIT of 80, longest "
+            "302 chars and median 171, because _single_line defaults to a 200 char cut and "
             "_marked_tip then prepends a gate sentence"),
-    Pending(
-        gate="hint-jargon", key="hint:shadow.mode", owner="dev6 / arp-ui-params",
-        why="the hint runs 66 chars and spells vsm the way the table stores it; a tooltip is UI "
-            "text and the display form of an abbreviation is the caps (10.113 clause five)"),
-    Pending(
-        gate="hint-jargon", key="hint:shadow.blocker", owner="dev6 / arp-ui-params",
-        why="the hint runs 56 chars and spells pcf, pcss and vsm in their stored lower case, "
-            "while the same group's label prints VSM in advanced_render.py's rows"),
-    Pending(
-        gate="hint-jargon", key="hint:tone.operator", owner="dev6 / arp-ui-params",
-        why="the hint runs 65 chars and spells aces, filmic and reinhard in their stored lower "
-            "case, 4 tokens where arp_strings.DISPLAY_TOKENS already has a display form"),
     Pending(
         gate="display-token", key="combo:arpMode_shadow_mode", owner="dev7 / arp-ui-widgets",
         why="the drop-down lists all 3 items as pcf / pcss / vsm while the AO group two rows "
@@ -225,8 +246,13 @@ KNOWN_PENDING = (
             "notch; the fix is the same StrongFocus line icons.py ThemedComboBox already "
             "carries, not a behaviour change"),
     Pending(
+        gate="label-length", key="label:enable", owner="dev6 / arp-ui-copy",
+        why="the renamed master row is 22 characters against the 17 the shortened table shipped; "
+            "at 131 px inside the 148 px name column it does not clip, so this is the ceiling and "
+            "not the layout -- reword it, or raise LABEL_LIMIT with a ruling that says 22 is short"),
+    Pending(
         gate="wheel", key="atreeviewer/ui/material_editor.py:QCheckBox", owner="dev3",
-        why="material_editor.py line 701 builds the same bare QCheckBox outside the ARP panel; "
+        why="material_editor.py line 730 builds the same bare QCheckBox outside the ARP panel; "
             "the rule is app-wide, so this is recorded to say where the remaining site is"),
 )
 
@@ -264,6 +290,14 @@ END = "@@ATREEVIEWER_ARP_UI_PROBE_END@@"
 #: document.  The child imports product modules only (which contract 7 allows) and never
 #: reaches into ``tools/**``, and it writes no file: it reads the shipped widgets and prints
 #: what they measured.
+#:
+#: Every top-level it shows is parked on a non-primary screen first (CONTRACT.md 10.114), and
+#: the payload records which screen that was and that screen's ``devicePixelRatio``, because a
+#: record without the density half cannot tell a panel that changed from a panel that moved.
+#: ``tools/arp_ui_shot.py`` already owns ``park_on_secondary``, but the boundary above is what
+#: keeps this suite from importing it, so the child carries its own copy of the rule's two
+#: parts and ``ScreenParkingTest`` pins that copy against the shipped instrument -- a drift
+#: there must turn this suite red rather than quietly move the window back over the desk.
 _PROBE_SOURCE = '''
 from __future__ import annotations
 import json, os, re, sys
@@ -280,6 +314,7 @@ def note(what, exc):
     out["errors"].append("%s: %s: %s" % (what, type(exc).__name__, exc))
 
 try:
+    from PySide6 import QtGui
     from PySide6.QtCore import QSettings
     from PySide6.QtWidgets import QApplication, QComboBox, QFrame, QLabel, QWidget
     from atreeviewer.ui import advanced_render as ar
@@ -297,7 +332,53 @@ if not out["unavailable"]:
     out["qss_bytes"] = len(theme.apply_theme(app) or "")
     out["platform"] = str(app.platformName())
     out["style"] = str(app.style().metaObject().className())
-    out["dpr"] = float(app.primaryScreen().devicePixelRatio())
+    # The density the numbers were NOT taken at, kept beside the one they were: 10.114 says a
+    # record without its DPR cannot tell a panel that changed from a panel that moved.
+    out["primary_dpr"] = float(app.primaryScreen().devicePixelRatio())
+    out["primary_screen"] = str(app.primaryScreen().name() or "?")
+
+    # ---- the 10.114 parking, carried in the child because tests/ may not import tools/ ----
+    def park(widget):
+        """Move a top-level onto a non-primary screen; never let it fail the run.
+
+        Called on the widget *before* ``show()`` and that ordering is the point, not style:
+        moving an already-shown window across the 1.75/1.0 boundary makes the platform plugin
+        re-apply the frame and the client area grows 8 px, so a bare tab handed 360 px comes
+        back 368 px wide and the experiment has measured a panel of a different width than the
+        one it asked for.  Parked first, the requested size survives the move intact.
+
+        A single-screen box -- which is what the ``offscreen`` fallback is -- has nowhere to
+        put the window, so the note says so and the gate skips instead of reddening the tree.
+        """
+        try:
+            screens = list(QtGui.QGuiApplication.screens())
+            primary = QtGui.QGuiApplication.primaryScreen()
+            others = [s for s in screens if s is not primary]
+            chosen = others[0] if others else primary
+            if chosen is None:
+                return {"note": "none", "screen": "", "dpr": 0.0, "secondary": False}
+            geo = chosen.geometry()
+            # The screen's own origin plus the margin.  A left-hand secondary has a negative x
+            # and Qt honours it, so the origin is not clamped to zero.
+            widget.move(int(geo.x()) + __PARK_MARGIN__, int(geo.y()) + __PARK_MARGIN__)
+            name = str(chosen.name() or "?")
+            return {"note": ("secondary " + name) if others
+                    else ("primary " + name + " (no secondary screen)"),
+                    "screen": name,
+                    "dpr": float(chosen.devicePixelRatio()),
+                    "secondary": bool(others)}
+        except Exception as exc:
+            note("park", exc)
+            return {"note": "unknown", "screen": "", "dpr": 0.0, "secondary": False}
+
+    out["screens"] = [{"name": str(s.name() or "?"),
+                       "dpr": float(s.devicePixelRatio()),
+                       "geometry": [int(v) for v in (s.geometry().x(), s.geometry().y(),
+                                                     s.geometry().width(),
+                                                     s.geometry().height())],
+                       "primary": s is QtGui.QGuiApplication.primaryScreen()}
+                      for s in QtGui.QGuiApplication.screens()]
+    out["parks"] = []
 
     def pump(times):
         for _ in range(times):
@@ -318,7 +399,12 @@ if not out["unavailable"]:
             host = getattr(row, "host", None)
             if host is None:
                 continue
+            textw = 0
+            if getattr(row, "name_label", None) is not None:
+                textw = int(row.name_label.fontMetrics().horizontalAdvance(
+                    str(row.name_label.text() or "")))
             entry = {"demand": int(host.minimumSizeHint().width()), "row": box(host),
+                     "label_px": textw,
                      "kind": str(getattr(getattr(row, "spec", None), "kind", "")),
                      "label": str(getattr(getattr(row, "spec", None), "label", "")),
                      "controls": {}}
@@ -383,8 +469,12 @@ if not out["unavailable"]:
             window.add_tab(kind)
         pump(12)
         window.resize(1280, 800)
+        parked = park(window)
+        parked["what"] = "window"
         window.show()
         pump(12)
+        parked["pos"] = [int(window.x()), int(window.y())]
+        out["parks"].append(parked)
         window.resize(1, 1)
         pump(12)
         tab = window.advanced_render_tab()
@@ -401,6 +491,15 @@ if not out["unavailable"]:
             "scroll_minimum_hint": int(tab.scroll.minimumSizeHint().width()),
             "viewport_width": int(tab.scroll.viewport().width()),
             "body_minimum_hint": int(tab.host.minimumSizeHint().width()),
+            # Where the window actually ended up, read back off the handle rather than from the
+            # move() that asked for it: 10.114 rule 3 records the screen and its DPR together,
+            # and the intent is not the record.
+            "actual_screen": (str(window.windowHandle().screen().name())
+                              if window.windowHandle() and window.windowHandle().screen()
+                              else ""),
+            "actual_dpr": (float(window.windowHandle().screen().devicePixelRatio())
+                           if window.windowHandle() and window.windowHandle().screen() else 0.0),
+            "pos": [int(window.x()), int(window.y())],
             "fits_panel_only": sorted(
                 k for k, r in rows.items()
                 if int(tab.scroll.viewport().width()) < r["demand"] <= int(panel.width())),
@@ -426,12 +525,21 @@ if not out["unavailable"]:
         for width in __CRAMPED_WIDTHS__:
             tab = ar.AdvancedRenderTab(controller=None)
             tab.resize(width, 780)
+            parked = park(tab)
+            parked["what"] = "cramped-%d" % width
             tab.show()
             pump(12)
+            parked["pos"] = [int(tab.x()), int(tab.y())]
+            parked["asked_width"] = int(width)
+            parked["actual_width"] = int(tab.width())
+            out["parks"].append(parked)
             viewport = int(tab.scroll.viewport().width())
             rows = row_map(tab)
             cramped[str(width)] = {
                 "viewport": viewport,
+                "asked_width": int(width),
+                "actual_width": int(tab.width()),
+                "screen": parked["screen"],
                 "tab_minimum_hint": int(tab.minimumSizeHint().width()),
                 "max_demand": max([r["demand"] for r in rows.values()] or [0]),
                 "over_viewport": sorted(k for k, r in rows.items()
@@ -451,7 +559,8 @@ if not out["unavailable"]:
 print("@@ATREEVIEWER_ARP_UI_PROBE_BEGIN@@")
 print(json.dumps(out))
 print("@@ATREEVIEWER_ARP_UI_PROBE_END@@")
-'''.replace("__CRAMPED_WIDTHS__", repr(CRAMPED_WIDTHS))
+'''.replace("__CRAMPED_WIDTHS__", repr(CRAMPED_WIDTHS)).replace(
+    "__PARK_MARGIN__", repr(PARK_MARGIN))
 
 _LIVE_CACHE = []  # type: list
 
@@ -584,30 +693,58 @@ def _width_literals():
 
 
 def _spin_arrow_painting():
-    """Is there any class under ``atreeviewer/ui`` that draws a spin arrow?"""
-    icons_tree = _tree(ICONS_PATH)
-    spin_classes = []
-    for node in ast.walk(icons_tree):
-        if isinstance(node, ast.ClassDef):
-            bases = {base.id for base in node.bases if isinstance(base, ast.Name)}
-            if bases & {"QSpinBox", "QDoubleSpinBox", "QAbstractSpinBox"}:
-                spin_classes.append(node.name)
-    painted = []
+    """Which spin classes exist under ``atreeviewer/ui``, and which of them paint.
+
+    Two different questions, because the tree answered them differently twice in one day:
+    ``icons.ThemedDoubleSpinBox`` was added with a ``paintEvent`` for exactly this defect, and
+    no product panel constructs it -- measured 2026-12-30, every one of the 40 numeric fields on
+    the live Advanced Render panel is still an ``_ARPSpinBox``, which overrides ``wheelEvent``
+    and nothing else.  A guard that only asked the first question would have gone green on the
+    commit that did not fix the panel.
+    """
+    painters = set()
+    subclasses = set()
     for path in _ui_files():
         try:
             tree = _tree(path)
         except (SyntaxError, ValueError):
             continue
+        relative = os.path.basename(path)
         for node in ast.walk(tree):
             if not isinstance(node, ast.ClassDef):
                 continue
             bases = {base.id for base in node.bases if isinstance(base, ast.Name)}
             if not (bases & {"QSpinBox", "QDoubleSpinBox", "QAbstractSpinBox"}):
                 continue
+            subclasses.add(node.name)
             if any(isinstance(child, ast.FunctionDef) and child.name == "paintEvent"
                    for child in node.body):
-                painted.append("%s.%s" % (os.path.basename(path), node.name))
-    return {"spin_subclasses": spin_classes, "spin_painters": painted}
+                painters.add(node.name)
+    return {"spin_subclasses": sorted(subclasses), "spin_painters": sorted(painters)}
+
+
+def _numeric_classes(payload):
+    """The Qt class names every live numeric field on the docked panel reports.
+
+    Read off the widget itself, which is the only way to catch a fix that landed as a class
+    nobody constructs: the probe logs ``metaObject().className()`` per control, so a panel built
+    out of the unpainted spin class says so here even though the painted one exists in the tree.
+    """
+    return sorted({box["cls"] for entry in payload["rows"].values()
+                   for slot, box in entry["controls"].items()
+                   if (slot == "spin" or slot.startswith("axis")) and box["cls"]})
+
+
+def _spin_arrow_offenders(payload):
+    """The two ways rule 8 can fail, kept apart because they need different owners."""
+    status = _spin_arrow_painting()
+    out = set()
+    if not status["spin_painters"]:
+        out.add("panel:spin-arrow-unpainted")
+    live = _numeric_classes(payload)
+    if status["spin_painters"] and live and set(live) - set(status["spin_painters"]):
+        out.add("panel:spin-widget-not-routed")
+    return out
 
 
 def _hint_tokens():
@@ -735,8 +872,9 @@ class _Guard(unittest.TestCase):
         if geometry and not payload.get("geometry_trusted"):
             self.skipTest(
                 "the live panel was measured under the %r plugin, and offscreen answers "
-                "different sizes than the shipped style -- the same panel reports 707 px there "
-                "against 614 px here -- so a width claim read off it would be a claim about the "
+                "different sizes than the shipped style -- the same docked viewport reads "
+                "704 px there against 614 px here, and the window minimum reads 817 against "
+                "743 -- so a width claim read off it would be a claim about the "
                 "plugin (the brief's standing instruction: QT_QPA_PLATFORM=windows)"
                 % payload.get("platform"))
         return payload
@@ -922,11 +1060,11 @@ class RowLabelLengthTest(_Guard):
         module = _arp_params()
         long = sorted((len(item.label), item.name, item.label) for item in module.ARP_PARAMS
                       if len(item.label) > LABEL_LIMIT)
-        self.assertFalse(
-            long,
-            "labels over LABEL_LIMIT = %d characters: %s (longest today: %d)"
-            % (LABEL_LIMIT,
-               ", ".join("%s (%d) %r" % row for row in long),
+        keys = sorted("label:" + name for _n, name, _t in long)
+        self.check(
+            "label-length", keys,
+            "labels over LABEL_LIMIT = %d characters: %s (longest in the table: %d)"
+            % (LABEL_LIMIT, ", ".join("%d (%s) %r" % row for row in long),
                max(len(item.label) for item in module.ARP_PARAMS)))
 
     def test_the_labels_the_panel_prints_are_the_labels_the_table_declares(self):
@@ -939,22 +1077,24 @@ class RowLabelLengthTest(_Guard):
         self.assertFalse(drifted, "rows whose printed label is not the table's: %s" % drifted)
 
     def test_no_label_is_wider_than_the_fixed_name_column_that_has_to_hold_it(self):
-        """The pixel half of the same rule: the words must fit the column they are given.
+        """The pixel half of the same rule, measured on the glyphs and not on the widget.
 
-        The name label is handed ``ROW_LABEL_W`` with ``setFixedWidth``, so a label whose own
-        minimum hint exceeds it is cut rather than wrapped -- and the row's demand grows
-        instead of its name becoming readable, which is rule 1 arriving from rule 2.
+        A label handed ``setFixedWidth`` reports its own minimum hint as exactly that width no
+        matter what it contains, so the hint cannot answer whether the words fit -- measured
+        2026-12-30, all 50 name labels report a hint of 148 px, the longest of them 22
+        characters.  What fits is ``fontMetrics().horizontalAdvance`` against the column, which
+        is the number a person's eye is given: the widest is ``enable`` at 131 px inside
+        ``ROW_LABEL_W`` = 148 px, so nothing is cut today and a row that gets reworded past the
+        column fails here rather than in a screenshot.
         """
         payload = self.live()
         column = payload["label_width_constant"]
         self.assertGreater(column, 0, "ROW_LABEL_W read as %d, so the column has no width" % column)
-        clipped = sorted("%s wants %d px" % (key, entry["controls"]["name_label"]["hint"])
-                         for key, entry in payload["rows"].items()
-                         if "name_label" in entry["controls"]
-                         and entry["controls"]["name_label"]["hint"] > column)
-        self.assertFalse(clipped,
-                         "name labels wanting more than the %d px column gives them: %s"
-                         % (column, clipped))
+        clipped = sorted("%s: %d px of text in a %d px column"
+                         % (key, entry["label_px"], column)
+                         for key, entry in payload["rows"].items() if entry["label_px"] > column)
+        self.assertFalse(clipped, "name labels that do not fit the column they are fixed to: %s"
+                         % clipped)
 
 
 # ---------------------------------------------------------------------------
@@ -1174,6 +1314,11 @@ class TooltipCeilingTest(_Guard):
         table that grows a word, which is the failure mode a hand-written list of shader names
         would have.  A hint that then uses the lower-case form is written for the ABI rather
         than for the pointer resting on the control.
+
+        This gate had three rows parked in it an hour ago (``shadow.mode``, ``shadow.blocker``,
+        ``tone.operator``) and the copy pass cleared all three, which is the shape the list is
+        meant to have: the guard stays, the exemption goes.  Measured 2026-12-30 after that pass:
+        50 hints, longest 71 chars, 0 with a stored-case token, 0 with a dotted key.
         """
         vocab = _hint_tokens()
         offenders = _hint_jargon_sites()
@@ -1190,8 +1335,8 @@ class TooltipCeilingTest(_Guard):
         ``params.hint`` is bounded and ``params.description`` is not, and the panel hands a
         control the description through ``_single_line`` -- whose own default cut is 200
         characters -- and then prepends a gate sentence.  Measured on a live docked panel
-        2026-12-30: 117 of 189 tooltips exceed the ceiling, the longest at 302 characters and
-        the median at 164, which is why this case is parked with its number instead of being
+        2026-12-30: 116 of 189 tooltips exceed the ceiling, the longest at 302 characters and
+        the median at 171, which is why this case is parked with its number instead of being
         written down as the intended design.
         """
         payload = self.live()
@@ -1467,24 +1612,38 @@ class PaintedArrowTest(_Guard):
                          "360 pixels of flat panel colour in the probe log ruling 10.32 cites")
 
     def test_something_paints_the_spin_arrows_the_sheet_has_already_boxed(self):
-        """The spin pair is the same trap one step further along, and nothing is in the step.
+        """The spin pair is the same trap one step further along, and it is a routing trap.
 
         The sheet places ``QSpinBox::up-arrow`` and ``::down-arrow`` explicitly in a 7x4 box --
         which, per the measurement 10.32 records, suppresses the base style's glyph for a
-        sub-control the sheet names -- and hands the drawing to "the widget in icons.py".
-        ``icons.py`` defines no spin subclass and no ``QDoubleSpinBox`` anywhere overrides
-        ``paintEvent``, so the column arrives as an empty grey strip with a seam through it.
-        That is what the close-ups show, and it is why this case is parked with a number rather
-        than asserted as the intended design.
+        sub-control the sheet names -- and hands the drawing to the widget.  A painting spin
+        class now exists (``icons.ThemedDoubleSpinBox``, added for this defect), so the
+        remaining way to fail is the quiet one: build the panel out of the other class.
+        Measured 2026-12-30 on the live docked panel, all 40 numeric boxes -- the 28 single-spin
+        rows and the 12 axis fields of the four XYZ rows -- report ``_ARPSpinBox``, which
+        overrides ``wheelEvent`` and has no ``paintEvent``, and ``ThemedDoubleSpinBox`` is
+        constructed by no product file at all, only by a test.  The parked entry is that routing,
+        not the glyph, and the class-name read is what makes the difference visible: a guard that
+        only asked whether a painting spin class exists would have gone green on the commit that
+        left this panel exactly as broken as it was.
         """
+        payload = self.live()
         status = _spin_arrow_painting()
+        live = _numeric_classes(payload)
+        painted = sum(1 for entry in payload["rows"].values()
+                      for slot, box in entry["controls"].items()
+                      if (slot == "spin" or slot.startswith("axis")) and box["cls"])
+        self.assertTrue(
+            live,
+            "the probe named %d numeric boxes on the live panel and none of their classes, so "
+            "this gate could not tell a painted spin from an unpainted one and would have gone "
+            "green on an empty measurement" % painted)
         self.check(
-            "spin-arrow",
-            [] if (status["spin_subclasses"] or status["spin_painters"])
-            else ["panel:spin-arrow-painting"],
-            "nothing paints a spin arrow: icons.py defines spin subclasses %s and the ui layer "
-            "paints %s, while the sheet still boxes the arrow sub-controls at 7x4"
-            % (status["spin_subclasses"] or "none", status["spin_painters"] or "nothing"))
+            "spin-arrow", _spin_arrow_offenders(payload),
+            "the sheet boxes the spin arrow sub-controls at 7x4 and suppresses the base style's "
+            "glyph there; the ui layer paints them in %s, but the panel's %d live numeric fields "
+            "are all %s, so the fix never reached this panel"
+            % (status["spin_painters"] or "nobody", painted, ", ".join(live)))
 
 
 # ---------------------------------------------------------------------------
@@ -1594,17 +1753,173 @@ class TokenDisplayTest(_Guard):
 
 
 # ---------------------------------------------------------------------------
+# the premise every measurement above rests on -- 10.114: parked off the primary screen
+# ---------------------------------------------------------------------------
+
+#: The shipped capture instrument.  Read as text and walked as a tree, never imported:
+#: contract 7 keeps ``tools/**`` off the self-test path, and the boundary test below is the
+#: only reason the copy inside the probe can be trusted to stay the same rule.
+SHOT_TOOL_PATH = os.path.join(ROOT, "tools", "arp_ui_shot.py")
+
+
+def _shipped_park_rule():
+    """What ``tools/arp_ui_shot.py`` says the parking rule is, without importing it."""
+    tree = _tree(SHOT_TOOL_PATH)
+    margin = None
+    parker = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "PARK_MARGIN":
+                    margin = node.value.value
+        if isinstance(node, ast.FunctionDef) and node.name == "park_on_secondary":
+            parker = node
+    moves = []
+    if parker is not None:
+        for node in ast.walk(parker):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                    and node.func.attr == "move":
+                moves.append(ast.unparse(node))
+    return {"margin": margin, "has_parker": parker is not None, "moves": moves,
+            "uses_geometry_origin": any("geo.x()" in m or "geometry().x()" in m for m in moves),
+            "clamps_to_zero": any("max(0" in m for m in moves)}
+
+
+class CaptureParkingTest(_Guard):
+    """CONTRACT.md 10.114: a measuring window never opens over the owner's working screen.
+
+    This is not one of the nine review rules; it is the condition under which the numbers the
+    other nine are pinned to were allowed to be written down at all.  The primary here is a
+    ``DELL P2725QE`` at ``devicePixelRatio 1.75`` and the secondary is a ``DELL U2412M`` at
+    ``1.0``, so a gate that measures on one and asserts against a grab from the other is
+    comparing two different renders, and a window that flashes over the desk costs a real
+    measurement from the owner's side.  Four things are asserted: that every top-level the
+    probe shows was moved, that the move landed where it claimed, that the record carries the
+    density of the screen it landed on, and that the move did not silently resize the panel.
+    """
+
+    def payload(self):
+        payload, error = _live()
+        if payload is None:
+            self.skipTest("no live panel, so no capture was ever parked: " + str(error))
+        return payload
+
+    def test_every_top_level_the_probe_shows_landed_off_the_primary_screen(self):
+        """Rule 1 and rule 3 of 10.114: pick a non-primary screen and say which one.
+
+        A single-screen box is the one honest exception (rule 4), and on this tree that case
+        belongs to the ``offscreen`` fallback, whose synthetic screen is primary and nameless.
+        There the gate skips rather than reddening a machine that has nowhere to put the window.
+        """
+        payload = self.payload()
+        parks = payload.get("parks") or []
+        self.assertTrue(
+            parks,
+            "the probe recorded no parking at all, so its geometry numbers were taken wherever "
+            "the window manager happened to put the panel -- which on this box is over the desk")
+        screens = payload.get("screens") or []
+        secondaries = [s for s in screens if not s["primary"]]
+        if not secondaries:
+            self.skipTest("this box offers one screen (%s), so 10.114 rule 4 lets the run "
+                          "proceed on it; recorded screens: %s"
+                          % (", ".join(str(s["name"]) for s in screens) or "none", screens))
+        stray = sorted("%s -> %s" % (p["what"], p["note"]) for p in parks
+                       if not p.get("secondary"))
+        self.assertFalse(
+            stray,
+            "%d of %d measuring windows stayed on the primary screen: %s"
+            % (len(stray), len(parks), "; ".join(stray)))
+
+    def test_the_record_names_the_screen_it_landed_on_and_that_screens_density(self):
+        """Rule 3's second half: a screen name without its DPR is not a record.
+
+        The live dock is read back off its own ``windowHandle()`` rather than from the move()
+        that asked for it, because the intent is not the measurement -- and the requested
+        screen and the screen the window ended up on have to agree before any width below it
+        can be quoted.
+        """
+        payload = self.payload()
+        live = payload["live"]
+        parks = {p["what"]: p for p in payload.get("parks") or []}
+        window = parks.get("window")
+        self.assertIsNotNone(window, "the probe parked no window, so nothing recorded a screen")
+        self.assertTrue(
+            live.get("actual_screen"),
+            "the docked panel recorded no screen of its own, so its 614 px could be read as any "
+            "screen's -- 10.114 rule 3")
+        self.assertGreater(
+            float(live.get("actual_dpr") or 0.0), 0.0,
+            "the docked panel recorded a screen with no devicePixelRatio")
+        self.assertEqual(
+            live["actual_screen"], window["screen"],
+            "the probe parked on %r but the measured window reports it is on %r, so the screen "
+            "the thresholds came from is not the screen the record names"
+            % (window["screen"], live["actual_screen"]))
+        for entry in payload.get("cramped") or {}:
+            block = payload["cramped"][entry]
+            self.assertEqual(
+                block.get("screen"), window["screen"],
+                "the cramped %s px run measured on %r while the docked run measured on %r, so "
+                "the two halves of rule 1 are not the same render"
+                % (entry, block.get("screen"), window["screen"]))
+
+    def test_parking_did_not_change_the_width_the_probe_asked_for(self):
+        """The trap this suite fell into once, so it is now asserted rather than noticed.
+
+        Moving an already-shown top-level across the 1.75/1.0 boundary makes the platform
+        plugin re-apply the frame: measured 2026-12-30, a bare ``AdvancedRenderTab`` handed
+        300/360/420 px comes back 308/368/428 px wide and its viewport 8 px wider at every one
+        of them, so the run has measured a panel three sizes different from the three it asked
+        for.  Parking before ``show()`` keeps the requested width intact, which is the order the
+        probe uses and the order this gate holds it to.
+        """
+        payload = self.payload()
+        grew = sorted("%s px asked, %s px measured (viewport %s px)"
+                      % (block["asked_width"], block["actual_width"], block["viewport"])
+                      for block in (payload.get("cramped") or {}).values()
+                      if block["actual_width"] != block["asked_width"])
+        self.assertFalse(
+            grew,
+            "the cramped widths are not the widths the panel was handed, so rule 1's "
+            "reachability claim is about sizes nobody asked for: %s -- park before show()"
+            % "; ".join(grew))
+
+    def test_the_probe_and_the_screenshot_instrument_apply_one_rule(self):
+        """Two copies of a rule are two chances to disagree, so the copy is pinned.
+
+        ``tools/arp_ui_shot.py`` owns ``park_on_secondary`` and the probe carries its own
+        because a test may not import the tool.  This reads the tool's tree and requires the
+        margin, the non-primary choice and the unclamped negative origin to still match; a
+        change to either half that the other does not follow turns red here instead of
+        producing two families of numbers.
+        """
+        self.assertTrue(os.path.isfile(SHOT_TOOL_PATH),
+                        "the capture instrument moved, so this pin is pointing at nothing: %s"
+                        % SHOT_TOOL_PATH)
+        rule = _shipped_park_rule()
+        self.assertTrue(rule["has_parker"],
+                        "tools/arp_ui_shot.py no longer defines park_on_secondary, which is the "
+                        "shared half of 10.114; either restore it or move this pin to whatever "
+                        "replaced it -- do not delete the requirement")
+        self.assertEqual(
+            rule["margin"], PARK_MARGIN,
+            "the shipped instrument parks at a %s px margin and the probe at %s px, so a repro "
+            "and a run of the suite are not looking at the same placement"
+            % (rule["margin"], PARK_MARGIN))
+        self.assertTrue(rule["uses_geometry_origin"],
+                        "park_on_secondary no longer moves to the chosen screen's own origin, "
+                        "which is the half of 10.114 rule 2 a left-hand negative x depends on")
+        self.assertFalse(rule["clamps_to_zero"],
+                         "park_on_secondary clamps the screen origin to zero again, and a "
+                         "left-hand secondary at x = -1920 becomes an off-screen window")
+
+
+# ---------------------------------------------------------------------------
 # the allow-list itself
 # ---------------------------------------------------------------------------
 
 #: Gates that read the live panel, mapped to a function returning their offender keys.  A
 #: test asserts against the same measurement, so the audit below cannot disagree with it.
-def _spin_arrow_offenders(_payload):
-    status = _spin_arrow_painting()
-    return set() if (status["spin_subclasses"] or status["spin_painters"]) \
-        else {"panel:spin-arrow-painting"}
-
-
 _EVALUATORS = {
     "row-width": lambda payload: set(
         key for key, entry in payload["rows"].items() if entry["demand"] > MIN_VIEWPORT_W),
@@ -1618,6 +1933,9 @@ _EVALUATORS = {
         else set(),
     "spin-arrow": _spin_arrow_offenders,
     "hint-jargon": lambda payload: set(_hint_jargon_sites()),
+    "label-length": lambda payload: set(
+        "label:" + item.name for item in _arp_params().ARP_PARAMS
+        if len(item.label) > LABEL_LIMIT),
     "wheel": lambda payload: _wheel_offenders(),
 }
 
