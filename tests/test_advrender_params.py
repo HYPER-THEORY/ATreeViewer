@@ -14,8 +14,10 @@ Six families of assertion, one class each:
 
 ``TableModelTest``
     The table is well formed: unique names, every group used, kinds from the declared
-    set, a label and a description nobody can mistake for a placeholder, defaults inside
-    their own range, count choices ascending, mode tokens exactly the code map's keys.
+    set, a label narrow enough for the panel's name column, a one-line hint of at most
+    ``HINT_LIMIT`` characters for the tooltip, a description nobody can mistake for a
+    placeholder, defaults inside their own range, count choices ascending, mode tokens
+    exactly the code map's keys.
 
 ``RoundTripTest``
     The CLI promise: ``format_value`` writes a token ``parse`` reads back to the same
@@ -218,12 +220,39 @@ class TableModelTest(unittest.TestCase):
                          "are sized by this")
 
     def test_labels_and_descriptions_are_real_sentences(self):
+        """Each row carries a name the column fits, a blurb the tooltip fits, and a record.
+
+        Three sentences per row, three different jobs: ``label`` is the control's name in a
+        column about 118 pixels wide, ``hint`` is what the tooltip says while a person drags,
+        and ``description`` is the measurement record the CLI answers with and no widget prints.
+        """
+        by_group = {}
         for item in params.ARP_PARAMS:
             self.assertTrue(item.label, item.name + " has no label")
             self.assertTrue(item.label[0].isupper(),
                             item.name + " label is not capitalised: " + item.label)
             self.assertTrue(item.label.isascii(), item.name + " label is not ASCII")
             self.assertNotIn("\n", item.label)
+            # The name column is the width of a short phrase, so a row that needs more words
+            # says them in its hint rather than truncating here.
+            self.assertLessEqual(len(item.label), 24,
+                                 item.name + " label is too wide for the name column: "
+                                 + item.label)
+            seen = by_group.setdefault(item.group, {})
+            self.assertNotIn(item.label, seen,
+                             "%s and %s share the label %r inside the %s section"
+                             % (seen.get(item.label), item.name, item.label, item.group))
+            seen[item.label] = item.name
+            # A hint is the tooltip, so it is one readable line, not the description's history.
+            self.assertTrue(item.hint, item.name + " has no hint for the tooltip")
+            self.assertTrue(item.hint.isascii(), item.name + " hint is not ASCII")
+            self.assertNotIn("\n", item.hint, item.name + " hint is not one line")
+            self.assertNotIn("\r", item.hint, item.name + " hint is not one line")
+            self.assertEqual(item.hint[-1], ".", item.name + " hint is not a sentence")
+            self.assertLessEqual(len(item.hint), params.HINT_LIMIT,
+                                 item.name + " hint will not fit a tooltip: " + item.hint)
+            self.assertNotEqual(item.hint, item.description,
+                                item.name + " ships its whole record as its blurb")
             self.assertGreaterEqual(len(item.description), 30,
                                     item.name + " description is a placeholder")
             self.assertTrue(item.description.isascii(),
@@ -234,6 +263,9 @@ class TableModelTest(unittest.TestCase):
                              item.name + " description is not a sentence")
             self.assertEqual(params.label(item.name), item.label)
             self.assertEqual(params.description(item.name), item.description)
+            self.assertEqual(params.hint(item.name), item.hint)
+        self.assertEqual(len(by_group), len(params.ARP_GROUPS),
+                         "a declared group has no row to name")
 
     def test_defaults_are_legal_for_their_own_range(self):
         for item in params.ARP_PARAMS:
@@ -294,7 +326,7 @@ class TableModelTest(unittest.TestCase):
         for item in params.ARP_PARAMS[:3]:
             row = item.as_dict()
             self.assertEqual(sorted(row), sorted(
-                ["choices", "default", "description", "group", "kind", "label",
+                ["choices", "default", "description", "group", "hint", "kind", "label",
                  "maximum", "minimum", "name", "step"]))
             self.assertEqual(row["name"], item.name)
             self.assertIsInstance(row["choices"], list)
@@ -462,6 +494,7 @@ class RefusalTest(unittest.TestCase):
                      lambda: params.default("nope.nope"),
                      lambda: params.label("nope.nope"),
                      lambda: params.description("nope.nope"),
+                     lambda: params.hint("nope.nope"),
                      lambda: params.group_of("nope.nope")):
             _refusal(self, call, "nope.nope", "unknown name")
         with self.assertRaises(ValueError) as caught:
@@ -804,7 +837,7 @@ class GateTableTest(unittest.TestCase):
         """Five rows describe a plane that no pass draws: the reason names that switch."""
         state = self._state(enable=True)
         for name in self.GROUND_ROWS:
-            self.assertEqual("no effect while Enable Ground Plane (ground.enable) is off",
+            self.assertEqual("no effect while Enable Ground (ground.enable) is off",
                              params.gate_reason(name, state), name)
             self.assertEqual("ground.enable", params.primary_gate(name, state).keys[0], name)
         state["ground.enable"] = True
@@ -940,8 +973,8 @@ class GateTableTest(unittest.TestCase):
         no_terms = self._state(enable=True, **{"ground.enable": True, "gtao.enable": False,
                                                "dfao.enable": False, "contact.enable": False})
         self.assertEqual(
-            "no effect while none of Enable GTAO (gtao.enable), Enable DFAO (dfao.enable)"
-            " and Enable Contact Shadow (contact.enable) is on",
+            "no effect while none of Enable GTAO (gtao.enable), Enable DFAO (dfao.enable) and"
+            " Enable Contact (contact.enable) is on",
             params.gate_reason("ground.ao", no_terms))
         self.assertEqual(params.GROUND_AO_TERMS, params.primary_gate("ground.ao", no_terms).keys)
         for term in params.GROUND_AO_TERMS:
@@ -1025,7 +1058,7 @@ class GateTableTest(unittest.TestCase):
         state omits is the table default -- the same reading ``changed`` uses -- and an unreadable
         object falls back the same way rather than reporting "live" for a state it never saw.
         """
-        self.assertEqual("no effect while Enable Ground Plane (ground.enable) is off",
+        self.assertEqual("no effect while Enable Ground (ground.enable) is off",
                          params.gate_reason("ground.size", {"enable": True}))
         self.assertTrue(params.is_inert("ground.color", {}))
         self.assertEqual(49, len(params.inert_names({})))
@@ -1041,7 +1074,7 @@ class GateTableTest(unittest.TestCase):
         """The panel composes one line per blocking switch, so it needs the bare clause."""
         state = self._state(enable=True)
         gate = params.primary_gate("ground.color", state)
-        self.assertEqual("Enable Ground Plane (ground.enable) is off",
+        self.assertEqual("Enable Ground (ground.enable) is off",
                          params.gate_clause(gate, state))
         self.assertTrue(params.gate_reason("ground.color", state).endswith(
             params.gate_clause(gate, state)), "the clause is the head of the reason")
@@ -1053,8 +1086,8 @@ class GateTableTest(unittest.TestCase):
         ao_gate = params.gates("ground.ao")[1]
         self.assertEqual(params.GROUND_AO_TERMS, ao_gate.keys)
         self.assertEqual(
-            "none of Enable GTAO (gtao.enable), Enable DFAO (dfao.enable) and Enable Contact"
-            " Shadow (contact.enable) is on",
+            "none of Enable GTAO (gtao.enable), Enable DFAO (dfao.enable) and Enable"
+            " Contact (contact.enable) is on",
             params.gate_clause(ao_gate, no_terms))
 
 class PurityTest(unittest.TestCase):
