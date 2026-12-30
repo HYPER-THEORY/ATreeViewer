@@ -601,9 +601,9 @@ class TestInertRowsSayWhy(_PanelCase):
         tab = self.open_panel_on(enable=True)
         for name in ("ground.color", "ground.size", "ground.offset", "ground.shadow",
                      "ground.ao"):
-            self.assertEqual("no effect while Enable Ground Plane (ground.enable) is off",
+            self.assertEqual("no effect while Enable Ground (ground.enable) is off",
                              tab.inert_reason(name), name)
-        self.assertIn("Shadow Filter (shadow.mode) is pcf, not vsm",
+        self.assertIn("Filter (shadow.mode) is pcf, not vsm",
                       tab.inert_reason("shadow.vsm_blur"))
         self.assertIn("Enable TAA (taa.enable) is on", tab.inert_reason("smaa.threshold"))
         self.assertEqual("", tab.inert_reason("shadow.resolution"))
@@ -659,7 +659,7 @@ class TestInertRowsSayWhy(_PanelCase):
         # and switching it back off puts the sentence on again, unchanged
         self.assertTrue(tab.apply("ground.enable", False))
         for name in rows:
-            self.assertEqual("no effect while Enable Ground Plane (ground.enable) is off",
+            self.assertEqual("no effect while Enable Ground (ground.enable) is off",
                              tab.inert_reason(name), name)
         self.assertQuietQt()
 
@@ -681,9 +681,9 @@ class TestInertRowsSayWhy(_PanelCase):
         self.assertEqual("shadow.mode", tab.gate_of("shadow.vsm_blur"))
         self.assertTrue(tab.apply("shadow.mode", "vsm"))
         self.assertEqual({"shadow.radius", "shadow.bias", "shadow.blocker"}, shadow_rows())
-        self.assertEqual("no effect while Shadow Filter (shadow.mode) is vsm, not pcf or pcss",
+        self.assertEqual("no effect while Filter (shadow.mode) is vsm, not pcf or pcss",
                          tab.inert_reason("shadow.bias"))
-        self.assertEqual("no effect while Shadow Filter (shadow.mode) is vsm, not pcss",
+        self.assertEqual("no effect while Filter (shadow.mode) is vsm, not pcss",
                          tab.inert_reason("shadow.blocker"))
         self.assertEqual("", tab.inert_reason("shadow.vsm_blur"))
         for name in ("shadow.samples", "shadow.normal_bias", "shadow.resolution", "shadow.extent"):
@@ -734,7 +734,7 @@ class TestInertRowsSayWhy(_PanelCase):
         reason = tab.inert_reason("ground.ao")
         self.assertEqual(
             "no effect while none of Enable GTAO (gtao.enable), Enable DFAO (dfao.enable) and"
-            " Enable Contact Shadow (contact.enable) is on", reason)
+            " Enable Contact (contact.enable) is on", reason)
         self.assertEqual("gtao.enable", tab.gate_of("ground.ao"))
         for key in params.GROUND_AO_TERMS:
             self.assertIn(params.label(key), reason, key)
@@ -853,9 +853,9 @@ class TestInertRowsSayWhy(_PanelCase):
         for note_text in INERT_NOTES:
             self.assertIn(note_text, [label.text() for label in tab.findChildren(QLabel)])
         tab.apply("enable", True)
-        self.assertIn("Enable Ground Plane (ground.enable) blocks ground.color",
+        self.assertIn("Enable Ground (ground.enable) blocks ground.color",
                       tab.inert_note())
-        self.assertIn("Shadow Filter (shadow.mode) blocks", tab.inert_note())
+        self.assertIn("Filter (shadow.mode) blocks", tab.inert_note())
         self.assertNotIn("Nothing on this panel", tab.inert_note())
         self.assertQuietQt()
 
@@ -864,7 +864,7 @@ class TestInertRowsSayWhy(_PanelCase):
         tab = self.open_panel_on(enable=True, **{"shadow.enable": True, "shadow.mode": "vsm"})
         note = tab.inert_note()
         self.assertTrue(note.startswith("Inert now: "), note)
-        self.assertIn("Shadow Filter (shadow.mode) blocks shadow.radius, shadow.bias,"
+        self.assertIn("Filter (shadow.mode) blocks shadow.radius, shadow.bias,"
                       " shadow.blocker", note)
         self.assertNotIn(" (enable)", note, "the master is on, so it has no business here")
         # Every other switch off: fifteen keys wait on the master row alone, and five are enough.
