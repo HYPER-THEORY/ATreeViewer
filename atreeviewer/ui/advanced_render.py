@@ -203,6 +203,16 @@ What the panel prints, and how far (CONTRACT.md 10.113, owner dev6's module, dev
     :meth:`displayed` and the ``arp`` verb all keep answering the lowercase token, which is the
     ``abi`` encoding and the stored spelling.  See :func:`arp_strings.display_token`.
 
+    The same caps reach a hover, from inside the ceiling helper rather than from this file:
+    :func:`params.gate_reason` writes "Filter is set to vsm" with the stored token, and
+    :func:`arp_strings.tip` / :func:`arp_strings.compose_tip` capitalise a whole lower-case word
+    that :data:`arp_strings.DISPLAY_TOKENS` spells in capitals before they bound the line.  That is
+    why the two lanes can disagree on case and must not be joined anywhere else: the tooltip shows
+    ``VSM`` while :meth:`AdvancedRenderTab.inert_reason`, the accessible description and
+    ``arpInert`` carry the table's sentence exactly as written.  A wash at this join site would have
+    to be repeated at every other ``tip`` call, and it would split the assertions in
+    ``tests/test_advrender_panel.py``, which derive a tooltip's expected head from the raw reason.
+
 
 Material for README.md (the ARP half of README is dev7's, and these facts are published under
 its "ARP" heading; the list stays here because it is what the panel itself promises)
