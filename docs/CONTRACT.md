@@ -9549,7 +9549,7 @@ main 上直接发红的门禁报的是噪声而不是缺陷，于是每条欠账
 静默扣掉然后报绿，而是把完整断言留在原地、调 `harness.skip_blocked(owner, contract, detail)`，
 `detail` 里带上实测数字——这条跳转会出现在 `tests/selftest.py` 的 "blocked tests (N)" 账表里，
 带 suite、条目、owner、contract 与等待原因。10.23 反对的是"没喂料的门禁"，而"发现了东西却
-报绿"的门禁比红更坏：读者分不清欠账与清白。今天上账 6 条，覆盖 12 个 key：
+报绿"的门禁比红更坏：读者分不清欠账与清白。合并落地后上账 2 条，覆盖 3 个 key：
 
 本轮槽位归属（dev4 空闲，只做合并暂存，无人工作）——这张表是 owner 名的唯一出处，
 `test_every_parked_case_names_a_ruling_that_exists_and_a_slot_the_ruling_lists` 就按它核查：
@@ -9566,18 +9566,16 @@ main 上直接发红的门禁报的是噪声而不是缺陷，于是每条欠账
 
 | gate | 条数 | owner 槽位 | contract | 实测到的欠账 |
 |-----|-----|-----------|---------|------------|
-| `numeric-size` | 2 | dev7 / arp-ui-integrate | 10.115 | 28 个值框与 12 个 axis 单元 `minimumWidth()` 全为 0 |
-| `spin-arrow` | 1 | dev7 / arp-ui-integrate | 10.115 | 表里摆了 7x4 的箭头格而面板无人构造画它的类 |
-| `prose` | 3 | dev6 / arp-ui-sentences | 10.113 | 137 / 120 / 246 字符三段，用户点名逐字删掉的那三段 |
-| `tooltip` | 1 | dev7 / arp-ui-integrate | 10.113 | 活的 docked 面板上 189 条 tooltip 有 116 条超 80，最长 302 |
-| `display-token` | 2 | dev7 / arp-ui-integrate | 10.113 | 两个 mode 下拉显示 3 条与 4 条小写 token，而同板 AO 组打印 GTAO/DFAO/TAA |
-| `wheel` | 3 | dev7 / arp-ui-integrate、dev3 / arp-ui-tooltip-gate | 10.113 | `advanced_render.py:864` 裸 `QSlider`、`:855` 裸 `QCheckBox`、`material_editor.py:730` 裸 `QCheckBox` |
+| `numeric-size` | 1 | dev7 / arp-ui-integrate | 10.115 | 一套 axis 列两种下限：color 行的 `_ARPCell` 声明 `AXIS_FIELD_W` 56 px，direction 行的 `VectorField` 声明 `arp_vector` 的 52 px |
+| `wheel` | 2 | dev7 / arp-ui-integrate、dev3 / arp-ui-tooltip-gate | 10.113 | `advanced_render.py:1306` 裸 `QCheckBox`、`material_editor.py:730` 裸 `QCheckBox` |
 
-一处合并顺序上的真问题，写在这里而不是藏在账里：`prose` 三条记给 dev6 / arp-ui-sentences，
-他们的分支确实把两段 `INERT_NOTES` 与 `MASTER_OFF_NOTE` 搬去了 `fidelity_notes`；而
-`arp-ui-integrate` 现在的样子仍在它自己那份 `advanced_render.py:1565` 把三段建进
-`self._note_labels`。两支落地的先后决定这三行是关掉还是重新打开，所以本文件把它记成一条欠账
-而不是"已经解决"——一道由合并顺序而不是由代码回答的门禁，不是门禁。
+合并顺序那道真问题已经由代码回答，所以它从账上消失了：`arp-ui-tipcomposite` 把删除三段散文与
+引入 `arp_strings` 放在同一个提交里落地，`arp-ui-integrate` 那份 `advanced_render.py` 里
+`self._note_labels`、`INERT_NOTES` 与 `MASTER_OFF_NOTE` 全部不再存在，探针实测 0 个可见散文
+QLabel、0 个 `arpRule_` 框。同一次合并付掉的还有 `tooltip`（189 条提示全部回到 80 以内）、
+`display-token`（两个下拉打印 PCF/PCSS/VSM 而 `itemData` 仍存小写）与 `spin-arrow`
+（值框改走 `icons.ThemedDoubleSpinBox`，矢量单元由同框的 `_ARPStepStrip` 代画一对箭头）——
+`PendingAllowListTest` 正是为了这一刻才反向核查每一条：账还在而缺陷已修，那行就红。
 
 上一轮登记的 `hint-jargon` 3 条与 `label:enable` 1 条本轮不在名单里，各自的原因也不同：前者
 的三处 hint 已经在表里被改写（`_hint_jargon_sites()` 现在实测返回空，名单若还留着它们就会
@@ -9594,15 +9592,23 @@ main 上直接发红的门禁报的是噪声而不是缺陷，于是每条欠账
   权威。
 - 部分修好不算修好。数字框若统一到一个正的但小于 96 的下限，产生的是
   `panel:spin-floor-too-small:<n>` 这个不在名单里的 key，门禁照红；两种角色各留一套宽度也会
-  产生 `panel:<role>-floors-not-one:<...>`，同样不在名单里。
+  产生 `panel:<role>-floors-not-one:<...>`；今天 axis 角色就是这一形，已登记为
+  `panel:axis-floors-not-one:52-56`，而 spin 角色收敛到一个 124 px 下限，已经离开名单。
 - gate 名不许打错。`_asserted_gates()` 扫本文件里真正调过 `self.check("...")` 的名字，名单里
   出现一个没人断言的 gate，就是给一条没在跑的规则开了豁免。
-- 没有条目的 gate——行宽、对齐、标题层级、圆角、调色板、缩写大写、箭头资产禁令、README
-  语法——今天就是绿的，一条豁免都不带。
+- 没有条目的 gate——行宽、对齐、标题层级、散文段落、tooltip 上限、显示名 token、spin 箭头
+  路由、滑块滚轮、圆角、调色板、缩写大写、箭头资产禁令、README 语法——今天就是绿的，一条
+  豁免都不带。标题层级那一条换了读法：`SectionHeader` 是画出来的部件，`arpRule_` 框恒为 0，
+  所以accent 竖条改由一次 `grab()` 的左沿像素证明它落地，两个层级各判一次，避免这道门禁在
+  数一个已经不存在的框时空跑。
 
-**五、10.116 留空。** 本节不占这个号，也不在文件里写它。它是 dev5 / arp-ui-floor 为 dock
-宽度下限要立的那一节；`MIN_WINDOW_W`、`MIN_VIEWPORT_W` 两个常数在 10.116 落地之前都只降不升，
-而本文件的失败文案已经把"抬它"这件事指名给了那个槽位。谁先把 10.116 写了，本节这条就作废。
+**五、10.116 已落地，本条按它改写。** 本节原先把 `MIN_WINDOW_W` 与 `MIN_VIEWPORT_W` 定为
+"只降不升"，因为抬它属于 dev5 / arp-ui-floor 还没立的那一节。10.116 现在写在下一节，两个常数
+就按它的实测重锚：面板学会自报行宽地板以后，裸面板在 300 / 360 / 420 三个宽度上一律答复
+468 px（`row_floor_width()` 写的 444 px 地板加面板自己的 24 px 边距），于是 `MIN_VIEWPORT_W`
+从 614 降到 432——地板变紧而不是断言变松，行仍不许越过视口；而 `MIN_WINDOW_W` 从 743 升到 828，
+因为 ARP dock 只占其中 468 px，帧的宽度改由另外三块面板说话。抬号的依据是那条裁定本身，
+不是"今天的数就是对的"：一旦面板重新成为帧的约束，828 就要往回走，而那条门禁会先红。
 
 **本节登记的未落地产品改动**（只描述，动手的是各自 owner，本文件一行产品代码都没改）：
 `advanced_render.py` 的裸 `QSlider`（:864）与裸 `QCheckBox`（:855）换成 10.53 那个形状的

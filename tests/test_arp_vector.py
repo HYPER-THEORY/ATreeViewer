@@ -24,10 +24,12 @@ accessible name, which is read out and never painted).
 One honest limit, stated rather than hidden.  The ``offscreen`` platform the self test runs under
 loads an *empty* font database -- ``QFontDatabase.families()`` answers 0 there and 214 on the
 native platform -- so ``horizontalAdvance`` is a stand-in and every absolute pixel figure below
-would be a number about the wrong font.  Cases that assert a width *budget* skip with that
-sentence when there are no families, and the rest -- equality, identity, pixels, events,
-semantics, teardown, source -- hold on either platform.  The same numbers measured natively, with
-pictures, are in ``cache/arp_vector_shot/shot.py``.
+would be a number about the wrong font.  Cases that assert a width *budget* report that as a
+blocked case naming this slot and CONTRACT.md 10.116 when there are no families, and the rest --
+equality, identity, pixels, events, semantics, teardown, source -- hold on either platform.  The
+platform a tier runs on is ``tests/selftest.py's`` decision and not this file's, so the native
+reading is taken by the capture instrument, ``tools/arp_ui_shot.py``, which sets it inside its own
+process and writes the pictures the budget was argued from.
 """
 
 from __future__ import annotations
@@ -103,14 +105,21 @@ def _has_font_metrics() -> bool:
 
 
 def _require_metrics(case: unittest.TestCase) -> None:
-    """Skip a width-budget case on a platform that has no font to budget against."""
+    """Report a width-budget case as owed when this platform has no font to budget against.
+
+    The reason names its owner and its ruling because an ownerless skip is how a gate goes quiet:
+    CONTRACT.md 10.23 counts a finding nobody is asked about as a failure of the ledger, not a pass.
+    """
     if _has_font_metrics():
         return
     case.skipTest(
-        "the offscreen platform loads an empty font database (0 families), so horizontalAdvance "
-        "answers from a stand-in font and an absolute pixel budget measured here is a number "
-        "about the wrong typeface.  Run with QT_QPA_PLATFORM=windows for this case; "
-        "cache/arp_vector_shot/shot.py is the same measurement taken natively, with pictures.")
+        "BLOCKED(owner dev8 / arp-ui-vector, contract 10.116): the offscreen platform loads an "
+        "empty font database (0 families), so horizontalAdvance answers from a stand-in face and an "
+        "absolute pixel budget read here is a number about a typeface the product never ships.  The "
+        "logical half of the same claim -- the group's right edge and the row's demand against the "
+        "panel's own floor -- is asserted on either platform, so what is owed here is the pixel "
+        "figure, which tools/arp_ui_shot.py takes natively; tests/selftest.py chooses the platform "
+        "and this file does not second-guess it")
 
 
 def _destroy(*widgets) -> None:
