@@ -645,6 +645,89 @@ class TestRowsComeFromTheTable(_PanelCase):
                          "the number box must end on the vector columns' right edge")
         self.assertQuietQt()
 
+    def test_every_number_box_of_a_role_is_one_size_across_the_panel(self):
+        """Defect 7's other half: not one row's three boxes, but one role's twelve.
+
+        :meth:`test_the_vector_rows_share_one_column_grid` is a per-row claim -- the three cells of
+        one composite agree with each other -- and it holds on a panel where the colour rows paint
+        57 px cells and the direction row paints 54, 55 and 54, because nothing in it compares a row
+        against a row.  The review's measurement was exactly that split:
+        ``{(57, 20): 9, (124, 22): 28, (56, 22): 3}``.  So this case asks the panel-wide question:
+        every box of one role is one size, and every box of the axis role opens on the same pixel as
+        the box of the same index above or below it, which is what "one vertical column" means.
+
+        Two figures are deliberately not claimed equal.  An axis cell is one pixel shorter than the
+        row on both top and bottom because each composite insets its cells by a frame, while a value
+        field is a bare box and keeps the whole ``theme.CONTROL_H``; the colour row is the certified
+        shape there and the direction row was the one that disagreed with it, so the guard is that
+        the twelve cells share *the colour row's* band.  And the two arrow columns still differ by a
+        pixel of that same frame -- 15 px of strip plus the frame, against this composite's 16 -- so
+        their left edges and their band are asserted and their widths are not: paying that last pixel
+        moves the direction row's certified 425 px demand, so it is reported rather than spent.
+        """
+        window = self.open_window()
+        tab = self.open_panel(window)
+        window.resize(560, 780)
+        window.show()
+        _pump(8)
+
+        cells = []
+        strips = []
+        for name in ("ground.color", "light.color", "light.ambient", "light.dir"):
+            field = tab.row_widget(name).findChild(QWidget, "arpVector_" + ascii_slug(name))
+            self.assertIsNotNone(field, name)
+            boxes = _component_boxes(field)
+            self.assertEqual(3, len(boxes), name)
+            for box in boxes:
+                cells.append((name, int(box.width()), int(box.height()),
+                              int(box.mapTo(tab, QPoint(0, 0)).x())))
+            strip = getattr(field, "strip", None)
+            if callable(strip):  # VectorTriple exposes the strip as a method
+                strip = strip()
+            self.assertIsNotNone(strip, name)
+            strips.append(strip)
+
+        self.assertEqual(12, len(cells), cells)
+        sizes = set((width, height) for _name, width, height, _x in cells)
+        self.assertEqual(1, len(sizes),
+                         "the panel's 12 component boxes are not one size: {0} across {1}".format(
+                             sorted(sizes), sorted(cells)))
+        cell_w, cell_h = sizes.pop()
+        self.assertGreaterEqual(
+            cell_w, advanced_render.AXIS_FIELD_W,
+            "a uniform axis column of {0} px is under the panel's own AXIS_FIELD_W, so the rows "
+            "were made to agree by shrinking them".format(cell_w))
+        self.assertEqual(
+            cell_h, advanced_render.ROW_BAND_H - 2,
+            "the component boxes are {0} px tall, not the colour row's {1} px inset band".format(
+                cell_h, advanced_render.ROW_BAND_H - 2))
+
+        columns = [[], [], []]
+        for index, (_name, _w, _h, left) in enumerate(cells):
+            columns[index % 3].append(left)
+        for index, lefts in enumerate(columns):
+            self.assertEqual(4, len(lefts), "only {0} rows reached box {1}".format(
+                len(lefts), index + 1))
+            self.assertEqual(1, len(set(lefts)),
+                             "component box {0} of the four vector rows opens at {1}".format(
+                                 index + 1, sorted(lefts)))
+
+        bands = set(int(strip.height()) for strip in strips)
+        self.assertEqual(1, len(bands), "the four arrow columns are not one band: {0}".format(
+            sorted(bands)))
+        edges = set(int(strip.mapTo(tab, QPoint(0, 0)).x()) for strip in strips)
+        self.assertEqual(1, len(edges), "the arrow column starts at {0}".format(sorted(edges)))
+
+        spins = [box for box in tab.findChildren(QDoubleSpinBox)
+                 if str(box.metaObject().className()) == "_ARPField"]
+        self.assertTrue(spins, "the panel built no value fields, so this half of the gate is empty")
+        value_sizes = set((int(box.width()), int(box.height())) for box in spins)
+        self.assertEqual(1, len(value_sizes), "the {0} value fields are not one size: {1}".format(
+            len(spins), sorted(value_sizes)))
+        self.assertEqual(advanced_render.NUM_FIELD_W, value_sizes.pop()[0],
+                         "the shared number box moved off NUM_FIELD_W")
+        self.assertQuietQt()
+
     def test_a_token_row_shows_an_abbreviation_and_stores_the_token(self):
         """10.113's fifth clause, on the two rows it was written for.
 
