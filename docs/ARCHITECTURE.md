@@ -255,28 +255,30 @@ fixture 缓存在 `cache/selftest/synth` 下，不管缓存和写入器是否还
 `core.errors.single_line_ascii`，也就是第 6 节那套单行 ASCII 词汇。
 
 `params.py` 的纯 Python 是刻意选的，理由写在它的模块文档里：面板
-（`ui/advanced_render.py:arp_params` `:224`）、CLI 的 `arp` 动词
+（`ui/advanced_render.py:arp_params` `:374`）、CLI 的 `arp` 动词
 （`cli/controller.py:HeadlessController.arp_keys` `:2850`）和打包器 `abi.py` 读
 的是同一张表，这张表必须在没有 GPU 也没有 GUI 的机器上照样能回答。每个键名因此只
 在这里写一次，连同默认值、区间与含义：面板从表里派生控件，控制器从表里派生会话状
-态，两边都发明不出一个跟对方不一致的默认值。"含义"在表里是两份文字而不是一份，只是这一版
-上屏的只有一份：`ArpParam.description` 既由 CLI 的 `arp <key>` 逐字发出，也是面板每行 tooltip
-排在门禁句子后面的那半句；`ArpParam.hint` 连同它的上限 `params.HINT_LIMIT`（80 字符）已经住在
-表里、由 `tests/test_advrender_params.py` 的 `TableModelTest` 逐键量着，面板却一个字都不印它。
-名字列的长度同理是表里的常量 `params.LABEL_LIMIT`（22 字符），不是哪个手写的像素数；列本身的
-像素宽是 `advanced_render.ROW_LABEL_W`，`tools/arp_ui_shot.py` 的 manifest 把它记作
-`name_label_width` 148。面板也还没有撤掉自己写的说明：行的下面排着 `INERT_NOTES` 的两段与一条
-`arpGateNote`，`enable` 拧开后再多一条 `arpQuietNote`，所以"表以外没有一句文案"在这一版不成立。
-取值同理：存储、`params.format_value`、手册列出的与面板组合框显示的都是同一个小写 token
-（`pcf`、`pcss`、`vsm`、`aces`、`filmic`、`none`、`reinhard`），`tools/arp_ui_shot.py --popups` 在
-420 宽上拍到的 `shadow.mode` 列表就是 `pcf / pcss / vsm`；把候选改成大写缩写的是
-`arp-ui-integrate` 那条分支上的组合框委托，本树没有，显示层至今不是第三个权威。
+态，两边都发明不出一个跟对方不一致的默认值。"含义"在表里是两份文字而不是一份，两份
+都上屏、各走各的出口：`ArpParam.description` 由 CLI 的 `arp <key>` 逐字发出并被 README 引用，
+`ArpParam.hint` 才是面板每行 tooltip 排在门禁句子后面的那半句——`advanced_render.row_sentence`
+只读 `hint`，没有 `hint` 的行退回自己的 label，绝不退回去切 `description`（50 条出货描述里 47 条超过
+80 字符，最长的那条 2817）。名字列的长度是表里的常量 `params.LABEL_LIMIT`（22 字符），像素宽是
+`advanced_render.ROW_LABEL_W`（150 px），`tools/arp_ui_shot.py` 的 manifest 把它记作
+`name_label_width` 150。面板也不再往布局里写自己的说明：`INERT_NOTES` 的两段、`MASTER_OFF_NOTE`
+那条整板汇总与 `enable` 拧开后的 `arpQuietNote` 都已从 `advanced_render.py` 删净，一个原因只写在
+它所解释的那一行上——探针实测活面板 0 个可见散文 QLabel、0 个 `arpRule_` 框、192 条 tooltip 一条
+都不越过 `params.HINT_LIMIT`（最长 69 字符），这是 CONTRACT.md 10.113 第一节立的规矩。
+取值同理：存储、`params.format_value` 与手册列出的都是小写 token（`pcf`、`pcss`、`vsm`、`aces`），
+面板的组合框把它们显示成大写缩写（`PCF`、`PCSS`、`VSM`），而 `setItemData` 存的仍是原 token——
+显示走 `arp_strings.display_token`，`tools/arp_ui_shot.py --popups` 在 420 宽上拍到的 `shadow.mode`
+列表就是 `PCF / PCSS / VSM`，显示层不是第三个权威，它只是不换存储。
 协议侧的那份副本也被钉住了 --
 `cli/protocol.py:ARP_KEYS` `:117` 是 `arp` 动词的文法，存在的理由是渲染层缺失时
 `arp` 与 `help arp` 仍要能答，而
 `tests/test_static_rules.py:OwnershipBoundaryTest` 的
 `test_the_protocol_arp_keys_equal_the_parameter_table`（`:1198`）逐键比对它与
-`params.ARP_PARAM_NAMES`（`:750`）。
+`params.ARP_PARAM_NAMES`（`:785`）。
 
 ## 11. 着色器各自独立
 

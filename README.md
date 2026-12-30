@@ -867,14 +867,15 @@ facade 命令进控制器；成功之后 `mark_dirty()`，失败时把控制器�
 （50 个键里 49 个有上游，只有 `enable` 自己不等别人），`params.gate_reason` 把这张图写成一句人话，
 `AdvancedRenderTab._refresh_gates` 在每次回读之后把当前状态下动不了的行标出来——名字列变暗、每个控件的
 tooltip 用那句话起头、同一句还写进无障碍描述和那一行的 `arpInert` 属性、点一下名字列就经
-`focus_gate` 滚到并聚焦那个父键。一个原因只写在它所解释的那一行上；"面板不打印成段说明"在
-这一版还不成立——行的下面照旧排着 `INERT_NOTES` 的两段与一条 `arpGateNote`，出货默认下三段
-都看得见（`tools/arp_ui_shot.py --full` 拍得到），`enable` 拧开后再多一条 `arpQuietNote`。
-tooltip 的后半句取的也是 `ArpParam.description` 而不是 `ArpParam.hint`：`hint` 连同它的上限
-`params.HINT_LIMIT`（80 字符）已经住在表里、由 `tests/test_advrender_params.py` 的
-`TableModelTest` 逐键量着，面板却一个字都不印它。把散文从布局里删净是 `arp-ui-sentences`
-那条分支做的事，把后半句换成 `hint` 是 `arp-ui-tooltip-gate` 那条分支做的事，本树的代码里
-两条都没有。
+`focus_gate` 滚到并聚焦那个父键。一个原因只写在它所解释的那一行上：行的下面不再排任何成段说明，
+`INERT_NOTES` 的两段、`enable` 关掉时那条 `arpGateNote` 汇总与拧开后的 `arpQuietNote` 都已经从
+`advanced_render.py` 删净——是删掉而不是缩写，整板惰性那句话的归属是渲染层自己的
+`fidelity_notes()["arp"]` 与本文；探针在活的 docked 面板上实测 0 个可见散文 QLabel，这是
+CONTRACT.md 10.113 第一节的规矩。tooltip 的后半句取的是
+`ArpParam.hint` 而不是 `ArpParam.description`：`row_sentence` 只读 `hint`，没有 `hint` 的行退回自己的
+label，因为 50 条出货描述里 47 条超过 `params.HINT_LIMIT` 的 80 字符（最长的一条 2817），照着它切的
+只会是半句没说完的话。门禁句与行句都要上过屏时由 `arp_strings.compose_tip` 合成——两段各自都合规
+不等于并起来合规，装不下的那半句是整句丢掉而不是留下一个断尾。
 只把 `enable` 拧开、其余留在表里声明的默认，标出来的有 10 行：`ground.color`、`ground.size`、`ground.offset`、
 `ground.shadow`、`ground.ao`、`shadow.blocker`、`shadow.vsm_min_variance`、`shadow.vsm_max_variance`、
 `shadow.vsm_blur`、`smaa.threshold`；按真正出货的默认（`enable` 自己关着）则是 49 行，除 `enable` 以外的
