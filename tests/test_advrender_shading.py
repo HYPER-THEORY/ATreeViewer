@@ -701,11 +701,11 @@ def section_anchor(group):
     font, no widget and no pixel.
 
     The match is on the stem and not the whole word, because "Light Colour" under "Lighting"
-    names its section exactly as loudly as "Enable DFAO" under "DFAO"; :func:`
-    tests.test_advrender_params._echoing_words` makes the same call for the same reason, and the
-    two files have to agree about what an echo is or one of them is wrong.  Words shorter than
-    three letters are left out, because "AO" is the name of the effect and no heading is spelled
-    that short.
+    names its section exactly as loudly as "Enable DFAO" under "DFAO"; the helper
+    ``tests.test_advrender_params._echoing_words`` makes the same call for the same reason, and
+    the two files have to agree about what an echo is or one of them is wrong.  Words shorter
+    than three letters are left out, because "AO" is the name of the effect and no heading is
+    spelled that short.
     """
     title_words = [w for w in re.findall(r"[a-z]+",
                         str(params.GROUP_TITLES.get(group, group)).lower()) if len(w) >= 3]
