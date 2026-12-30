@@ -1177,6 +1177,10 @@ class AdvancedRenderTab(QWidget):
         self.scroll.setMinimumHeight(theme.SPACING * 6)
 
         self._build_rows()
+        # Without a tail a folded panel has nothing to spend the viewport's surplus on, so the
+        # scroll area hands it to every heading and the sections float apart.  The tail keeps the
+        # rows stacked at the top and puts the empty space where an empty space belongs.
+        body.addStretch(1)
         root.addWidget(self.scroll, 1)
         # The rows are what make this panel wide, and they only exist from the line above, so the
         # width floor is written here and nowhere earlier.  See :meth:`_apply_row_floor`.
