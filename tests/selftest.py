@@ -72,6 +72,17 @@ for _entry in (ROOT, HERE, FIXTURES):
 
 import harness  # noqa: E402
 
+#: The Qt platform a tier runs on is the runner's decision, not the shell's.  Every UI suite
+#: opens real widgets and asks them for geometry, and each of them only *defaults* the platform
+#: to ``offscreen`` with ``os.environ.setdefault`` -- so one ``export QT_QPA_PLATFORM=windows``
+#: in the environment turns a test run into dozens of top-level windows mapped on the primary
+#: screen, which is exactly what contract 10.114 forbids.  A suite that genuinely needs the
+#: native plugin says so itself (``tools/arp_ui_shot.py`` sets the variable before it imports
+#: Qt); nothing needs it for a tier.  ``ATREEVIEWER_WINDOWED_QT=1`` restores the old behaviour
+#: for the rare interactive session that wants to watch the windows appear.
+if os.environ.get("ATREEVIEWER_WINDOWED_QT") != "1":
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
 EXIT_OK = 0
 EXIT_FAILURES = 1
 EXIT_HARNESS = 2
