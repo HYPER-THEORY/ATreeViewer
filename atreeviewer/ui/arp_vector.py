@@ -4,7 +4,9 @@ The Advanced Render panel's colour and direction rows each carry three numeric f
 main each of them is a buttoned ``QDoubleSpinBox``.  Measured on the committed sheet, one of
 those boxes cannot be pushed under ~119 px however hard its stylesheet is squeezed, because
 the floor is ``QAbstractSpinBox``'s "seven m's" content assumption and not the digits: a colour
-row therefore asks for 606..614 logical px and the panel's viewport is 332 wide.  Three boxes
+row therefore asks for 606..614 logical px and the panel's viewport is 332 wide (the 332 is the
+framed measuring window's own client area; 10.114 replaced it with 324 on the unmapped window and
+ruling 10.116's floor has since taken the panel to 432).  Three boxes
 with their buttons switched off land at 237, which is still not enough once the 150 px label
 column and the row's two marks are paid for.  This module is the shape that does fit, and it
 fits because of one observation: **a row of three fields needs one stepper, not three.**  The
