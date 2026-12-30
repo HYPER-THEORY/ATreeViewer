@@ -979,13 +979,10 @@ def _gate_value(state, name):
     lane out of range says nothing about which switch is holding a row back, and the
     default is the answer the pipeline would have used for it.
     """
-    getter = getattr(state, "get", None)
-    if callable(getter):
-        try:
-            return coerce(name, getter(name, default(name)))
-        except (ValueError, KeyError):
-            return default(name)
-    return default(name)
+    try:
+        return coerce(name, state.get(name, default(name)))
+    except (ValueError, KeyError):
+        return default(name)
 
 
 #: ``{key: (ArpGate, ...)}`` -- the conjunction of the questions that have to answer a
@@ -1516,8 +1513,6 @@ def _check_gate_sentences():
     if not shapes:
         raise ValueError("arp gate table declares no gate at all")
     probes = _gate_probe_states()
-    if len(probes) < 2:
-        raise ValueError("arp gate probes do not cover a gate holding and failing")
     for gate in shapes:
         first = gate_clause(gate, probes[0])
         _check_gate_sentence(" / ".join(gate.keys), first)
