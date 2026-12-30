@@ -78,6 +78,11 @@ FIELD_GAP = 3
 #: This is :data:`advanced_render._FRAME_W` seen from this side: the colour row's cells are inset
 #: by one pixel of frame, and a triple whose fields start at column 0 would paint its first box
 #: one pixel to the left of the box above it.
+#:
+#: One of these plus :data:`STRIP_W` is the same 17 px ``advanced_render.SPIN_STRIP_W +
+#: 2 * advanced_render._FRAME_W`` charges for the direction rows' arrow column -- the other side
+#: of the composite invariant the two UI files share, held together by
+#: ``tests/test_arp_ui_rules.py``.
 FIELD_INSET = 1
 
 #: Height of one component field.  ``FIELD_H`` minus the inset above top and bottom, which is the
@@ -89,6 +94,15 @@ CELL_H = FIELD_H - 2 * FIELD_INSET
 #: Width of the shared stepper.  The committed sheet already spends exactly this much on a
 #: combo box's drop-down (``QComboBox::drop-down { width: 16px }``) and 14 px on a spin box's own
 #: buttons, so one column of 16 is a width the theme has already decided a stepper gets.
+#:
+#: One pixel wider than :data:`advanced_render.SPIN_STRIP_W`, on purpose: the direction row's
+#: strip sits inside a frame that costs a pixel on each side while this one is charged with the
+#: single :data:`FIELD_INSET` instead, and only while ``advanced_render.SPIN_STRIP_W +
+#: 2 * advanced_render._FRAME_W`` keeps equalling :data:`FIELD_INSET` + :data:`STRIP_W` (17) do
+#: the two composites split one row width into the same thirds.  The pixel between the two
+#: strips' own widths is the ruled seam
+#: ``test_every_number_box_of_a_role_is_one_size_across_the_panel`` in
+#: ``tests/test_advrender_panel.py`` reports rather than spends.
 STRIP_W = 16
 
 #: Ink of the strip's two cells, and of the line between them.  Both are palette roles: the cell

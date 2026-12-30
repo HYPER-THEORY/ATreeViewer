@@ -10,8 +10,9 @@ them).  This file is the part of that order a machine can hold: every rule becom
 assertion, so a fix cannot quietly walk back, and the agents rewriting the panel get a
 checklist they can run against their own branch.
 
-Fourteen classes: the nine rules across twelve of them, the capture-parking premise, and the
-audit that keeps the debt list from outliving the debt
+Fifteen classes: the nine rules across twelve of them, the capture-parking premise, the
+cross-file clock-and-seam gate the two arrow columns answer to, and the audit that keeps the
+debt list from outliving the debt
 
 ``RowWidthDemandTest`` -- rule 1
     A row may not demand more width than the panel is ever going to hand it.  The threshold
@@ -73,6 +74,19 @@ audit that keeps the debt list from outliving the debt
     the gate reads the record instead of trusting the call that asked for the move.  A measurement
     taken from a mapped window is worth 8 px more width than the panel has in the product, so
     finding one reddens the suite rather than feeding a threshold.
+
+``StripClockSeamTest`` -- debt C1, the numbers the panel and ``arp_vector`` share
+    Not one of the nine rules but the debt pay-down that followed them: the panel's spin strip
+    and the vector field's strip each held a copy of Qt's 400/60 press-and-hold clock, and the
+    two composite width formulas depended on an invariant no comment carried.  The clock is
+    held twice -- once as a binding read off the source, because a value comparison alone keeps
+    passing through a re-hard-coded ``HOLD_MS = 400`` for exactly as long as the two files still
+    print the same number (which is how the second clock grew), and once as an equality between
+    the bound values -- and the seam is held as arithmetic: ``advanced_render.SPIN_STRIP_W +
+    2 * advanced_render._FRAME_W`` must equal ``arp_vector.FIELD_INSET + arp_vector.STRIP_W``
+    (17 px), ``ROW_BAND_H - 2 * _FRAME_W`` must equal ``arp_vector.CELL_H``, and the one pixel
+    between the two strips' own widths is never asserted away, because it is the seam
+    ``test_every_number_box_of_a_role_is_one_size_across_the_panel`` reports rather than spends.
 
 Why the live half runs in a child process
     Most of these rules are claims about laid-out pixels, so they need a real
@@ -1907,6 +1921,114 @@ class NumericColumnTest(_Guard):
                         if "reset" in entry["controls"]})
         self.assertEqual(len(edges), 1,
                          "reset marks end at %s px inside a %d px viewport" % (edges, viewport))
+
+
+# ---------------------------------------------------------------------------
+# debt C1 -- one clock and one sum across the two arrow columns
+# ---------------------------------------------------------------------------
+
+class StripClockSeamTest(unittest.TestCase):
+    """The two arrow columns hold one clock and one sum, read across the two files.
+
+    Debt item C1 from the unified assessment: ``advanced_render._ARPStepStrip`` and the
+    ``arp_vector`` strip each held a private copy of Qt's 400/60 press-and-hold rhythm, and the
+    two composite width formulas shared an invariant no comment carried.  This class is the
+    machine form of paying both: the clock becomes one clock the panel reads from
+    ``arp_vector``, and the invariant becomes an assertion neither file can walk away from
+    silently.  Every check here is static on purpose -- they are claims about source constants
+    and module attributes, not about laid-out pixels, so they need no probe child and no window.
+    """
+
+    def test_the_panel_strip_binds_its_clock_to_arp_vector_not_to_a_second_copy(self):
+        """The binding, read off the source, because value equality cannot see a coincidence.
+
+        A check that only compares ``_ARPStepStrip.HOLD_MS`` with ``arp_vector.STRIP_HOLD_MS``
+        goes on passing through a re-hard-coded ``HOLD_MS = 400`` for exactly as long as the two
+        files print the same number -- which is precisely how the second clock grew in the first
+        place.  So this gate reads the assignment itself: the strip's two numbers must be
+        aliases of ``arp_vector``'s, and no literal assignment of either name may exist anywhere
+        in the module, or the debt is back.
+        """
+        source = _read(PANEL_PATH)
+        self.assertRegex(
+            source, re.compile(r"^\s*HOLD_MS\s*=\s*arp_vector\.STRIP_HOLD_MS\s*$", re.MULTILINE),
+            "advanced_render.py must bind _ARPStepStrip.HOLD_MS to arp_vector.STRIP_HOLD_MS: one "
+            "panel cannot hold two copies of Qt's press-and-hold clock")
+        self.assertRegex(
+            source,
+            re.compile(r"^\s*REPEAT_MS\s*=\s*arp_vector\.STRIP_REPEAT_MS\s*$", re.MULTILINE),
+            "advanced_render.py must bind _ARPStepStrip.REPEAT_MS to arp_vector.STRIP_REPEAT_MS "
+            "for the same reason")
+        literal = re.search(r"^\s*(?:HOLD_MS|REPEAT_MS)\s*=\s*\d", source, re.MULTILINE)
+        self.assertIsNone(
+            literal,
+            "advanced_render.py assigns a strip timing as a literal (%r) -- the clock is "
+            "arp_vector's, and a second copy typed here drifts the day one file is edited"
+            % (literal.group(0).strip() if literal else ""))
+
+    def test_the_two_files_run_one_strip_clock(self):
+        """The values agree, so the strip and the panel step a held arrow at one speed.
+
+        This is the half the source sweep cannot carry alone: if ``arp_vector`` ever re-times
+        its strip, the binding above makes the panel follow automatically, and this gate is the
+        one that goes red if somebody pins ``advanced_render`` to yesterday's numbers instead.
+        Qt's own spin box holds 400/60 for its buttons, which is why the two files ship the same
+        two numbers rather than two opinions.
+        """
+        from atreeviewer.ui import advanced_render, arp_vector
+        self.assertEqual(
+            advanced_render._ARPStepStrip.HOLD_MS, arp_vector.STRIP_HOLD_MS,
+            "the panel strip's hold (%d ms) and arp_vector's (%d ms) are two clocks again"
+            % (advanced_render._ARPStepStrip.HOLD_MS, arp_vector.STRIP_HOLD_MS))
+        self.assertEqual(
+            advanced_render._ARPStepStrip.REPEAT_MS, arp_vector.STRIP_REPEAT_MS,
+            "the panel strip's repeat (%d ms) and arp_vector's (%d ms) are two clocks again"
+            % (advanced_render._ARPStepStrip.REPEAT_MS, arp_vector.STRIP_REPEAT_MS))
+
+    def test_the_two_arrow_columns_add_up_to_one_composite_width(self):
+        """The composite invariant, held: ``15 + 2 == 1 + 16 == 17``.
+
+        The direction rows' arrow column costs ``SPIN_STRIP_W + 2 * _FRAME_W`` and the colour
+        rows' costs ``FIELD_INSET + STRIP_W``; both composites are handed the same row width and
+        split it into thirds, so the two sums staying equal is what keeps a direction's Z box in
+        the colour rows' Z column (``arp_vector.VectorTriple._pin_components`` states the same
+        arithmetic from the placement side).  The sums are pinned to 17 as well because every
+        term is a hand-set constant of the ruling, not one derived from the theme.
+
+        What is deliberately *not* asserted is ``SPIN_STRIP_W == STRIP_W``: the two strips
+        differ by one pixel -- the panel's sits inside a frame on each side, the triple's is
+        charged the single inset instead -- and that pixel is the seam
+        ``test_every_number_box_of_a_role_is_one_size_across_the_panel`` in
+        ``tests/test_advrender_panel.py`` reports rather than spends.
+        """
+        from atreeviewer.ui import advanced_render, arp_vector
+        panel = advanced_render.SPIN_STRIP_W + 2 * advanced_render._FRAME_W
+        triple = arp_vector.FIELD_INSET + arp_vector.STRIP_W
+        self.assertEqual(
+            panel, triple,
+            "the two arrow-column sums disagree (%d px vs %d px), so the direction and colour "
+            "composites no longer split one row width into the same thirds" % (panel, triple))
+        self.assertEqual(
+            panel, 17,
+            "the shared arrow-column sum moved to %d px; 17 is the certified width and the 1 px "
+            "seam between the strips is ruled, so moving a term is a ruling, not an edit" % panel)
+
+    def test_one_row_band_minus_two_frames_is_one_vector_cell(self):
+        """The height half of the same cross-file arithmetic: 22 - 2 == 20.
+
+        A direction row's strip and cells are cut to ``ROW_BAND_H - 2 * _FRAME_W`` while the
+        triple fixes its fields at ``CELL_H = FIELD_H - 2 * FIELD_INSET``; both sides derive
+        from ``theme.CONTROL_H``, and the equality is what keeps the arrow column inside the
+        band its cells paint instead of hanging a pixel over it.  Only the equality is asserted,
+        not the 20: both halves derive from the theme constant, so a re-sized ``CONTROL_H``
+        keeps this invariant honest and this gate green.
+        """
+        from atreeviewer.ui import advanced_render, arp_vector
+        self.assertEqual(
+            advanced_render.ROW_BAND_H - 2 * advanced_render._FRAME_W, arp_vector.CELL_H,
+            "the panel's band-minus-frame height (%d px) and arp_vector's CELL_H (%d px) "
+            "disagree, so the arrow column and the cells it steps are two heights"
+            % (advanced_render.ROW_BAND_H - 2 * advanced_render._FRAME_W, arp_vector.CELL_H))
 
 
 # ---------------------------------------------------------------------------

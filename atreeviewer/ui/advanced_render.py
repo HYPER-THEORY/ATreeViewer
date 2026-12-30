@@ -323,6 +323,16 @@ SLIDER_STOPS = 1000
 #: The arrow column a :class:`_VectorField` buys once for its three cells.  ``icons`` needs 5 px
 #: of width and 4 of height per triangle to draw one at all, and a themed spin box reserves 14,
 #: so a row with three of its own spends 42 px on arrows and still cannot show three numbers.
+#:
+#: The strip is one term of a composite invariant the two UI files share: this strip plus a
+#: :data:`_FRAME_W` on each side has to keep summing to the same 17 px that
+#: :data:`arp_vector.FIELD_INSET` + :data:`arp_vector.STRIP_W` charges for the colour rows'
+#: arrow column, or the two composites split the shared row width into different thirds and the
+#: columns stop lining up.  ``tests/test_arp_ui_rules.py`` holds the two sums together.  The
+#: strip itself stays one pixel narrower than ``arp_vector.STRIP_W`` -- here the frame costs one
+#: pixel on each side, there the strip costs one more -- and that pixel is the ruled seam
+#: ``test_every_number_box_of_a_role_is_one_size_across_the_panel`` in
+#: ``tests/test_advrender_panel.py`` reports rather than spends.
 SPIN_STRIP_W = 15
 #: The floor for one vector cell.  The widest value the vector lane can hold is a direction
 #: component at the axis bound -- ``-16.000``, 40 px of Segoe UI 12 at the shipped metrics, plus
@@ -368,6 +378,12 @@ _COMBO_QSS = "QComboBox { padding: 1px 4px; min-height: 0px; }"
 #: The frame a :class:`_VectorField` draws for itself, in pixels, and the one number its cells'
 #: heights are cut by.  It is the app sheet's own ``border: 1px solid`` -- the field has to match
 #: the float row's box next to it, or the panel has two weights of outline.
+#:
+#: It is also the other term of the width invariant at :data:`SPIN_STRIP_W`: the two composites
+#: keep splitting one row width into the same thirds only while ``SPIN_STRIP_W + 2 * _FRAME_W``
+#: stays equal to :data:`arp_vector.FIELD_INSET` + :data:`arp_vector.STRIP_W`, and the geometry
+#: that uses the sum writes it with the named numbers rather than a collapsed ``17`` so the
+#: invariant stays readable where it is applied.
 _FRAME_W = 1
 #: What a vector row's three cells stand for, in order.  Names for the accessible tree only: the
 #: panel writes them nowhere on screen, because the position in the field is the label and a
@@ -820,9 +836,10 @@ class _ARPStepStrip(QWidget):
     apart in shape, colour, or the 5x4 floor below which ``icons`` leaves a cell blank.
     """
 
-    #: Qt's own button rhythm, the two numbers a spin box holds a pressed arrow to.
-    HOLD_MS = 400
-    REPEAT_MS = 60
+    #: Qt's own button rhythm, the two numbers a spin box holds a pressed arrow to, read out of
+    #: :mod:`.arp_vector` so one panel cannot hold two clocks.
+    HOLD_MS = arp_vector.STRIP_HOLD_MS
+    REPEAT_MS = arp_vector.STRIP_REPEAT_MS
 
     def __init__(self, field: Any, parent: Optional[QWidget] = None) -> None:
         QWidget.__init__(self, parent)
