@@ -241,13 +241,18 @@ class StaticCheckTest(unittest.TestCase):
         # call time (contract 7 keeps that table Qt free), so this file is the ui half of the ARP
         # parameter model and nothing under render may take its place.
         "atreeviewer/ui/advanced_render.py": "dev7: the advanced render parameter panel and its rows",
+        # dev5's headings for that panel.  The widget owns a paintEvent because the accent bar, the
+        # chevron and the row count are painted marks a sheet has no property to ask for, and it is
+        # the ui half of the ARP panel's row list rather than a general container.
+        "atreeviewer/ui/arp_sections.py": "dev5: the ARP section headers, their bars, chevrons and counts",
         "atreeviewer/ui/hierarchy_outline.py": "dev3: the outliner model, delegate, tree and tab",
         # CONTRACT.md 10.32: the icons QSS cannot produce.  Painting a QPixmap and re-putting it on
-        # the widgets that lose it (a dock title button, a combo arrow) is the file's whole job, so
+        # the widgets that lose it (a dock title button, a combo arrow, a spin box arrow) is the
+        # file's whole job, so
         # the binding is not an escape from the boundary; it carries no style proxy, because an
         # application-wide one costs every style query in the ui (ruled in CONTRACT.md 10.32,
         # measured in the same pass -- the scratch log that recorded it is long gone).
-        "atreeviewer/ui/icons.py": "dev3: the drawn icon factory, the dock title arming and the themed combo box",
+        "atreeviewer/ui/icons.py": "dev3/dev5: the drawn icon factory, the dock title arming, the themed combo box and the themed spin arrows",
         "atreeviewer/ui/main_window.py": "dev3: the window, its tabs, its status bar and the readiness QTimer",
         "atreeviewer/ui/material_editor.py": "dev3: the material editing widgets",
         "atreeviewer/ui/status_overlay.py": "dev3: the in-viewport overlay widget",
@@ -258,6 +263,10 @@ class StaticCheckTest(unittest.TestCase):
         # dev7's Advanced Render tier: same reason as the dock suite -- the rows are Qt widgets and
         # the only way to say "the panel read the session back" is to click the real thing.
         "tests/test_advrender_panel.py": "dev7: drives the advanced render panel's widgets offscreen",
+        # dev5's suite for the same panel's headings.  A bar, a chevron and a spin arrow are painted
+        # marks, so the only evidence that one landed is a grab of the widget that draws it
+        # (CONTRACT.md 10.44), and a grab needs the binding.
+        "tests/test_arp_sections.py": "dev5: grabs the ARP section headers and spin arrows offscreen",
         # dev6's launch warm-up.  The gate being tested lives in the pump of a widget, so the
         # case has to host a real tab offscreen: the binding is how it reaches that tab's
         # show/step doors, and nothing in the suite imports Qt for convenience.
