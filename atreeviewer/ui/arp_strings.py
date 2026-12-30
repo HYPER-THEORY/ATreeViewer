@@ -15,7 +15,9 @@ comment:
 * a mode combo prints the stored token, so the ``shadow.mode`` row reads ``pcf`` in
   lower case while every heading the same panel prints reads ``GTAO``, ``DFAO`` and
   ``TAA`` -- the caps ``params.GROUP_TITLES`` already hands out.  :func:`display_token`
-  is the display half of that pair, and it is display only: the token is the CLI
+  is the display half for a choice cell, and :func:`tip` runs the same caps over the prose
+  a hover shows, because ``params.gate_reason`` writes "Filter is set to vsm"; both are
+  display only: the token is the CLI
   grammar and the ABI encoding (``params.SHADOW_MODE_CODE``,
   ``params.TONE_OPERATOR_CODE``), so ``params.format_value`` keeps answering ``pcf`` and
   the combo keeps storing what it was handed.  ``tests/test_static_rules.py`` compares
@@ -32,7 +34,7 @@ module scope.  ``typing`` is the only import here, and it is only for the annota
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 #: The ceiling on one tooltip, in characters.  Rule, not preference: CONTRACT.md 10.113
 #: fixes the number so a row cannot grow a paragraph by drifting a local constant, and so
@@ -133,8 +135,13 @@ def tip(text: str, limit: int = TIP_LIMIT) -> str:
     A ``limit`` below :data:`TIP_LIMIT` is a caller's own measure; a ``limit`` too small to
     hold the marker and one word is answered with the marker alone, and no string of any
     length is ever shortened below the ceiling by refusing to say anything at all.
+
+    The case wash runs first, ahead of any cut: :func:`display_sentence` decides what a sentence
+    *says* and this function only decides how long it is, so the two cannot disagree about which
+    characters count toward ``limit``.  It also keeps the cut honest -- an abbreviation is four or
+    five characters either way, so capitalising cannot move a word across the boundary.
     """
-    folded = _escape(_fold(text))
+    folded = display_sentence(text)
     if len(folded) <= limit:
         return folded
     cut = _word_cut(folded, limit)
@@ -176,6 +183,74 @@ DISPLAY_TOKENS = {
     "filmic": "Filmic",
     "none": "None",
 }  # type: Dict[str, str]
+
+#: The part of :data:`DISPLAY_TOKENS` that is an *abbreviation* rather than a word: the entries
+#: whose display form is all capitals.  ``Reinhard``, ``Filmic`` and ``None`` are the other kind,
+#: and prose uses them mid clause ("the far side of a thin caster", "none of them is on"), so
+#: :func:`display_sentence` leaves their case to the writer instead of inventing a capitalisation
+#: rule it was never given.  Derived from the map rather than written beside it, so a token added
+#: to :data:`DISPLAY_TOKENS` in caps joins this set without anyone remembering to.
+ABBREVIATIONS = tuple(token for token, shown in DISPLAY_TOKENS.items() if shown.isupper())
+
+_ABBREVIATION_FORMS = {token: DISPLAY_TOKENS[token] for token in ABBREVIATIONS}
+
+
+def _word_char(ch: str) -> bool:
+    """Whether ``ch`` continues a word.  The ASCII set, since :func:`_escape` ran first."""
+    return ch.isalnum() or ch == "_"
+
+
+def _capitalise_abbreviations(line: str) -> str:
+    """``line`` with every whole word that is an abbreviation shown in the panel's caps.
+
+    The rule, stated because defect 9 turns on it: **a word run, matched exactly and in lower
+    case, replaced by its display form.**  A word run is maximal -- it stops only at a character
+    that is not a letter, a digit or an underscore -- so ``vsm`` inside ``vsm_blur`` is one word
+    equal to no key of :data:`_ABBREVIATION_FORMS` and comes back untouched, and so does ``tax``
+    or ``tavsm``.  Upper-case and mixed-case spellings are left alone for the same reason they
+    are not looked up: ``PCF`` is not a key, and a heading the table already writes in caps cannot
+    be improved by a second pass over it.  That makes the wash idempotent, which the panel needs:
+    :meth:`atreeviewer.ui.advanced_render._Row` recomputes every tooltip on every write.
+
+    Scanned rather than matched because ``re`` stays out of this file -- the hygiene pin in
+    ``tests/test_static_rules.py`` reads the module's import list, and this file has to build on a
+    tree with nothing to spare.
+    """
+    out = []  # type: List[str]
+    index = 0
+    length = len(line)
+    while index < length:
+        if _word_char(line[index]):
+            end = index
+            while end < length and _word_char(line[end]):
+                end += 1
+            word = line[index:end]
+            out.append(_ABBREVIATION_FORMS.get(word, word))
+            index = end
+        else:
+            out.append(line[index])
+            index += 1
+    return "".join(out)
+
+
+def display_sentence(text: Any) -> str:
+    """A whole sentence in the words and case the panel prints -- a wash, not a rewrite.
+
+    One mechanical thing and nothing else, so the sentence a person reads is still the sentence the
+    table wrote: every abbreviation the panel capitalises in a heading and in a choice cell is
+    capitalised here too (``Filter is set to vsm`` reads ``Filter is set to VSM``, matching
+    ``params.GROUP_TITLES``' ``GTAO`` and ``DFAO`` and :func:`display_token`'s ``VSM`).  The reason
+    it belongs here rather than at the join site is that a tooltip is assembled in three places and
+    read back from one: :func:`tip` bounds a row's own sentence, :func:`compose_tip` bounds a verdict
+    plus that sentence, and :mod:`.advanced_render` hands both straight to Qt, so a caller-side wash
+    has three call sites to remember and the tests derive their expectations from these functions.
+    :func:`params.gate_reason` keeps answering with the lowercase token, and so do the accessible
+    description and the ``arpInert`` property, which carry the table's sentence verbatim.
+
+    Idempotent, and bounded by nothing -- this fixes what a sentence *says*, :func:`tip` fixes how
+    long it is, and a caller that wants both asks for them in that order.
+    """
+    return _capitalise_abbreviations(_escape(_fold(text)))
 
 
 def display_token(token: Any) -> str:
@@ -239,8 +314,8 @@ def compose_tip(reason: str, blurb: str, limit: int = TIP_LIMIT) -> str:
     :meth:`atreeviewer.ui.advanced_render._Row` shares one tooltip between a slider and its field
     and only one of the two lanes always has something to say.
     """
-    head = _escape(_fold(reason))
-    tail = _escape(_fold(blurb))
+    head = display_sentence(reason)
+    tail = display_sentence(blurb)
     if not head:
         return tip(tail, limit)
     if not tail:

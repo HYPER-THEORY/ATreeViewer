@@ -45,8 +45,10 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import sys
 import unittest
+from itertools import product
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -99,11 +101,14 @@ class TipCeilingTest(unittest.TestCase):
         self.assertLessEqual(len(cut), arp_strings.TIP_LIMIT)
         self.assertTrue(cut.endswith(arp_strings.ELLIPSIS), cut)
         body = cut[:-len(arp_strings.ELLIPSIS)]
-        # The body is a prefix of the folded original and stops on a word: the character the
-        # cut spent is a space, so no letter was taken from the middle of a word.
+        # The body is a prefix of the folded, case-washed original and stops on a word: the
+        # character the cut spent is a space, so no letter was taken from the middle of a word.
+        # The wash is part of the baseline because it runs first -- an abbreviation is four or five
+        # characters either way, so capitalising moves no word across the boundary.
         folded = " ".join(_LONG.split())
-        self.assertTrue(folded.startswith(body), body)
-        remainder = folded[len(body):]
+        washed = arp_strings.display_sentence(folded)
+        self.assertTrue(washed.startswith(body), body)
+        remainder = washed[len(body):]
         self.assertTrue(remainder.startswith(" "), repr(remainder[:1]))
         self.assertNotEqual(body[-1:], " ")
 
@@ -160,6 +165,98 @@ class TipCeilingTest(unittest.TestCase):
             sum(1 for n in params.ARP_PARAM_NAMES
                 if len(params.spec(n).description or "") > arp_strings.TIP_LIMIT),
             47, "the measurement 10.113 cites is the one the rule was written against")
+
+    def test_an_abbreviation_in_prose_reaches_the_screen_in_caps(self):
+        """Defect 9, pinned at the door: a tooltip never prints ``vsm`` or ``pcss``.
+
+        The complaint was two gate sentences -- "Works only when Filter is set to pcss" and its
+        ``vsm`` twin -- because ``params.gate_reason`` writes the stored token and the panel copied
+        the sentence straight through.  The wash lives in this module rather than at the join site
+        for the reason the docstrings above give: a tooltip is assembled by :func:`tip` and
+        :func:`compose_tip` from both sides, and the tests derive their expectations from these two
+        functions.  Every abbreviation :data:`DISPLAY_TOKENS` spells in capitals has to survive here
+        in capitals; ``Reinhard``, ``Filmic`` and ``None`` are deliberately absent, because prose
+        uses those mid clause and the writer's case is the one that stays.
+        """
+        cases = {
+            "Works only when Filter is set to pcss":
+                "Works only when Filter is set to PCSS",
+            "Works only when Filter is set to vsm":
+                "Works only when Filter is set to VSM",
+            "Ignored by pcf and vsm.": "Ignored by PCF and VSM.",
+            "the taa row averages what gtao and dfao left": 
+                "the TAA row averages what GTAO and DFAO left",
+            "smaa covers the edge": "SMAA covers the edge",
+            "aces is the fitted curve": "ACES is the fitted curve",
+        }
+        for raw, shown in cases.items():
+            self.assertEqual(arp_strings.tip(raw), shown, raw)
+            self.assertEqual(arp_strings.compose_tip(raw, ""), shown, raw)
+            self.assertEqual(arp_strings.one_line(raw), shown, raw)
+
+    def test_the_wash_touches_whole_words_and_nothing_else(self):
+        """The word rule, stated so a later edit cannot widen it by accident.
+
+        A lower-case word run equal to an abbreviation key is replaced; anything else comes back as
+        it arrived.  That is what keeps ``vsm_blur`` -- a key a sentence may name -- out of the wash
+        while ``vsm`` alone goes through, and what keeps an already-capitalised heading, a name like
+        ``Tavsm``, and the ordinary words ``none``/``reinhard``/``filmic`` used in prose intact.
+        """
+        self.assertEqual(arp_strings.tip("a value in shadow.vsm_blur or PCF or Tavsm"),
+                         "a value in shadow.vsm_blur or PCF or Tavsm")
+        self.assertEqual(arp_strings.tip("a vsm and a PCF and a Tavsm"),
+                         "a VSM and a PCF and a Tavsm")
+        self.assertEqual(arp_strings.tip("none of them is on; reinhard stays soft"),
+                         "none of them is on; reinhard stays soft")
+        # Idempotence again: the panel recomputes every mark on every write.
+        for text in ("Filter is set to pcss", "shadow.vsm_blur is read by vsm"):
+            once = arp_strings.tip(text)
+            self.assertEqual(arp_strings.tip(once), once, text)
+
+    def test_every_gate_sentence_the_table_can_write_shows_its_caps(self):
+        """The shipped table, not a typed-in pair: no reachable gate sentence prints lower case.
+
+        Walked over the switches and mode choices the panel can actually be in, so the day a gate
+        names a new token the sentence it writes is covered here without anyone adding a case.  The
+        raw sentence is asserted to keep the stored spelling too -- the accessible description and
+        ``arpInert`` carry it verbatim, and 10.3 says a reason stays what the table said.
+        """
+        params = _arp_params()
+        # ``enable`` and ``shadow.enable`` are gates themselves, so they ride along as fixed facts
+        # rather than as axes of the walk: with the master down every row is gated by it and no mode
+        # sentence is ever what the panel reaches.
+        switches = ("contact.enable", "dfao.enable", "ground.enable",
+                    "gtao.enable", "taa.enable")
+        modes = tuple(params.spec("shadow.mode").choices)
+        abbrevs = tuple(arp_strings.ABBREVIATIONS)
+        lowered = []
+        mentions = 0
+        for flags in product((True, False), repeat=len(switches)):
+            state = dict(zip(switches, flags))
+            state[params.MASTER_KEY] = True
+            state["shadow.enable"] = True
+            for mode in modes:
+                state["shadow.mode"] = mode
+                for name in params.ARP_PARAM_NAMES:
+                    raw = params.gate_reason(name, state)
+                    if not raw:
+                        continue
+                    shown = arp_strings.tip(raw)
+                    if any(token.upper() in shown for token in abbrevs):
+                        mentions += 1
+                    bad = [token for token in abbrevs
+                           if re.search(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % token, shown)]
+                    if bad:
+                        lowered.append((raw, shown, bad))
+                    # The table's own record is untouched by the display lane.
+                    self.assertTrue(shown.lower().startswith(raw.lower()) or raw.lower() in
+                                    shown.lower(), raw)
+        self.assertGreaterEqual(mentions, 12,
+                                "the walk reached %d abbreviation sentences; it should reach every "
+                                "gate that names a mode" % mentions)
+        self.assertEqual(lowered, [],
+                         "gate sentences that still print a lower-case abbreviation: %r"
+                         % (lowered[:6],))
 
     def test_a_custom_limit_is_honoured(self):
         cut = arp_strings.tip(_LONG, 40)
@@ -254,11 +351,13 @@ class ComposeTipTest(unittest.TestCase):
 
     def test_the_blurb_is_dropped_before_the_reason_loses_a_word(self):
         # A reason with only a hair of room left cannot carry a whole word of blurb, and the
-        # answer is the reason alone -- not a reason with a stub and not a shorter reason.
+        # answer is the reason alone -- not a reason with a stub and not a shorter reason.  The
+        # expected form is the shown one: the join washes both halves through the same door the
+        # ceiling uses, so an abbreviation reads in caps here as it does in a choice cell.
         reason = "waiting on taa.enable and the resolve"
         out = arp_strings.compose_tip(reason, "x")
         self.assertLessEqual(len(out), arp_strings.TIP_LIMIT)
-        self.assertTrue(out.startswith(reason) or out == reason, out)
+        self.assertTrue(out.startswith(arp_strings.tip(reason)) or out == reason, out)
         # And a reason that fills the line on its own keeps every word it has.
         long_reason = "gate " * 15
         quiet = arp_strings.compose_tip(long_reason, "blurb blurb blurb")
