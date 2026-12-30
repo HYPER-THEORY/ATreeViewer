@@ -3446,8 +3446,33 @@ class ArpPanelHygieneTest(unittest.TestCase):
 
     # ------------------------------------------------------------ readiness
     def _restyle_landed(self):
-        """Whether the panel routes its printed text through :mod:`.arp_strings` yet."""
-        return os.path.isfile(self.STRINGS) and "arp_strings" in _source(self.PANEL)
+        """Whether the panel imports :mod:`.arp_strings` for real, as an import statement.
+
+        This used to be ``"arp_strings" in _source(self.PANEL)``.  A substring test on a file
+        whose comments name the modules it is waiting for is not a readiness probe: measured on
+        ``arp-ui-sentences``, one docstring that merely mentioned the module flipped four skipped
+        gates into live failures, because the sentence and tooltip ceilings then ran against a
+        panel that still routed nothing through the module.  An AST scan asks the one question the
+        clause actually makes a promise about -- does the panel import it -- and cannot be moved
+        by prose.
+        """
+        if not os.path.isfile(self.STRINGS):
+            return False
+        try:
+            tree = ast.parse(_source(self.PANEL))
+        except SyntaxError:
+            return False
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.ImportFrom, ast.Import)):
+                # ``from . import arp_strings`` carries no module string at all -- the package
+                # is implicit and the name lives in the alias list.  Reading only node.module
+                # made the panel's real import invisible and put the gates back to skipping.
+                base = str(node.module or "") if isinstance(node, ast.ImportFrom) else ""
+                if base.split(".")[-1] == "arp_strings":
+                    return True
+                if any(str(a.name).split(".")[-1] == "arp_strings" for a in node.names):
+                    return True
+        return False
 
     def _await_restyle(self, clause, evidence):
         self.skipTest(
