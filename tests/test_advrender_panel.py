@@ -65,7 +65,7 @@ from atreeviewer.ui import advanced_render, arp_sections, arp_strings  # noqa: E
 from atreeviewer.ui.advanced_render import (  # noqa: E402
     ARP_EVENT, DOOR_LISTEN, DOOR_RESET, DOOR_SET, DOOR_STATE, DOOR_UNLISTEN,
     NO_LANE_CLAUSE, NO_LANE_NOTE, QUIET_REASON_LIMIT, RENDER_SETTINGS_TITLE,
-    ROW_H, ROW_INDENT, ROW_LABEL_W, SWALLOWED_ROWS, TAB_KIND, AdvancedRenderTab,
+    ROW_BAND_H, ROW_H, ROW_INDENT, ROW_LABEL_W, SWALLOWED_ROWS, TAB_KIND, AdvancedRenderTab,
     _single_line, accessible_row_name, bound_mark, fold_memory, quiet_mark,
     reset_fold_memory, row_object_name, row_section, row_sentence, sections,
 )
@@ -2312,7 +2312,7 @@ class TestThePanelWritesNoProseAndOneEdge(_PanelCase):
         for name in params.names():
             label = self._row_text(tab, name)
             self.assertEqual(ROW_INDENT, label.parent().layout().contentsMargins().left(), name)
-            self.assertEqual(ROW_H, label.height(), name)
+            self.assertEqual(ROW_BAND_H, label.height(), name)
             edges.add(label.mapTo(tab.host, QPoint(0, 0)).x())
         self.assertEqual(1, len(edges),
                          "description columns do not share a left edge: {0}".format(sorted(edges)))
@@ -2323,14 +2323,15 @@ class TestThePanelWritesNoProseAndOneEdge(_PanelCase):
 
         A label that centres its text, or a row that grows to fit a two line description, moves the
         next row's words by a few pixels and the column reads as ragged even with a shared edge.
-        Every name column is pinned ``Qt.AlignLeft | Qt.AlignVCenter`` inside a band exactly
-        :data:`ROW_H` tall, so fifty rows stack with one vertical stride.
+        Every name column is pinned ``Qt.AlignLeft | Qt.AlignVCenter`` on the row's own
+        :data:`ROW_BAND_H` band -- the content box the controls are built on, not the taller
+        :data:`ROW_H` host -- so fifty rows stack with one vertical stride.
         """
         tab = self.open_panel_on(enable=True)
         for name in params.names():
             label = self._row_text(tab, name)
             self.assertEqual(Qt.AlignLeft | Qt.AlignVCenter, int(label.alignment()), name)
-            self.assertEqual(ROW_H, label.height(), name)
+            self.assertEqual(ROW_BAND_H, label.height(), name)
             self.assertLessEqual(label.sizeHint().height(), ROW_H, name)
         rises = set()
         heights = set()
@@ -4281,6 +4282,231 @@ class TestTheNameColumnHoldsItsWords(_PanelCase):
         self.assertGreaterEqual(
             worst[1], 0, "the tightest label %r (%s) is %d px over its column"
             % (worst[3], worst[0], -worst[1]))
+        self.assertQuietQt()
+
+
+def _ink_row_band(img, dpr, tab, widget, grey_cap):
+    """The vertical ink band ``widget`` paints inside a grab of ``tab``, or ``None``.
+
+    ``(centre, top, bottom)``, in tab-logical pixels, from the pixels and nothing else: a row
+    of the widget's rect that holds even one pixel darker than ``grey_cap`` in every channel is
+    ink, and the band is its first to its last such row.  Font metrics are deliberately not
+    asked -- this is the method the vertical-centring audit measured the panel with, and a
+    metric half-point cannot be argued with a painted row.
+
+    ``grey_cap`` follows the control's own paint: a name label only ever lays glyph ink, so it
+    is read at 190 and catches the anti-aliased edge of the words; a control also paints a
+    frame, so it is read at 150 and catches the ink that decides its band.
+    """
+    from PySide6.QtGui import QImage
+
+    img = img.convertToFormat(QImage.Format_RGB32)
+    top_left = widget.mapTo(tab, QPoint(0, 0))
+    x0, y0 = int(round(top_left.x() * dpr)), int(round(top_left.y() * dpr))
+    ww, hh = int(round(widget.width() * dpr)), int(round(widget.height() * dpr))
+    if y0 < 0 or y0 + hh > img.height() or x0 < 0 or x0 + ww > img.width():
+        return None
+    lo = hi = None
+    for yy in range(hh):
+        hit = False
+        for xx in range(ww):
+            p = img.pixel(x0 + xx, y0 + yy)
+            if ((p >> 16) & 255) < grey_cap and ((p >> 8) & 255) < grey_cap \
+                    and (p & 255) < grey_cap:
+                hit = True
+                break
+        if hit:
+            lo = yy if lo is None else lo
+            hi = yy
+    if lo is None:
+        return None
+    return (((lo + hi) / 2.0 + y0) / dpr, (y0 + lo) / dpr, (y0 + hi) / dpr)
+
+
+class TestTheNameCentresOnItsControl(_PanelCase):
+    """Defect 3's vertical residual: a row's name is inked on its control's band, not below it.
+
+    The complaint's horizontal half -- one left edge, one column -- is
+    :class:`TestTheNameColumnHoldsItsWords`; this is the half the audit measured second.  The
+    mechanism, read off the shipped tree: :meth:`AdvancedRenderTab._add_row` pads every row with
+    :data:`ROW_VPAD` and pins the name column ``setFixedHeight(ROW_H)`` -- 36 px of label inside
+    a 22 px content box -- and a ``QHBoxLayout`` answers an item that cannot shrink by anchoring
+    it to the content box's top.  A vertically centred label then prints its words 7 px below
+    the band every control on the row is built on, which is what the audit's ink census read:
+    deltas of control-minus-label of -7.1 to -7.7 px on every kind it sampled.
+
+    The fix sizes the name column to the content box (``ROW_BAND_H``): a layout item that fits
+    its cell is genuinely centred in it, so the words ride the band centre.  Widget-level
+    alignment cannot do this job and the shipped tree proved it: an oversized item is clamped to
+    its cell's top whatever alignment its ``addWidget`` carries, which is how an
+    ``Qt.AlignVCenter`` on the 36 px band failed to move it a pixel.  The label keeps the
+    alignment and the width (the one-baseline gates above read :data:`ROW_BAND_H` for the
+    height now), and the row's own geometry -- controls, band, rise -- does not move.
+
+    Measured, not metriced: :func:`_ink_row_band` reads the painted rows of a real ``grab()``
+    -- the runner's offscreen plugin paints real glyphs -- and the case asserts the painted
+    centre of the label's words against the painted centre of the row's control within 1.5 px,
+    over a census that carries every control shape the panel builds (box, spin, both combo
+    lanes, the colour composite and the direction composite).  The control side is asserted
+    separately against the row host's own centre, so a future move of the *controls* is named
+    as such rather than misread as a label regression.
+
+    One measured subtlety the method has to respect: a composite row's control is its
+    :class:`advanced_render._VectorField` / :class:`atreeviewer.ui.arp_vector.VectorTriple`
+    *frame*, and that is the widget whose ink is read.  Scanning the bare first cell instead
+    leaks one extra row of ink: the field paints its bottom border at the cell's own last
+    device row at a fractional DPR, and the cell's text-only ink then reads ~3 px low without
+    being so -- the cell's line edit centres its digits within a half pixel of the band, which
+    is exactly what the frame's ink reports.  A framed control's centre is decided by its
+    frame; the composite is read the same way.
+    """
+
+    #: One row of every control shape the panel builds, both combo lanes included.
+    CENSUS = (
+        ("enable", "check"),
+        ("ground.size", "spin"),
+        ("shadow.resolution", "combo"),
+        ("shadow.mode", "combo"),
+        ("ground.color", "field"),
+        ("light.dir", "field"),
+    )
+
+    def setUp(self) -> None:
+        _PanelCase.setUp(self)
+        app = _app()
+        theme_module = advanced_render.theme
+        saved = (app.styleSheet(), app.palette(), app.font())
+        theme_module.apply_theme(app)
+        self.addCleanup(self._restore_theme, app, saved)
+        self.tab = AdvancedRenderTab(controller=None)
+        self.addCleanup(self._drop_tab, self.tab)
+        self.tab.setAttribute(Qt.WA_DontShowOnScreen, True)
+        self.tab.resize(473, PANEL_H)
+        self.tab.show()
+        _pump(8)
+
+    _restore_theme = staticmethod(TestTheNameColumnHoldsItsWords._restore_theme)
+    _drop_tab = staticmethod(TestTheNameColumnHoldsItsWords._drop_tab)
+
+    def _band_control(self, row, role):
+        """The widget whose painted band the row's name has to sit on."""
+        if role == "check":
+            return row.check
+        if role == "spin":
+            return row.spin
+        if role == "combo":
+            return row.combo
+        self.assertIsNotNone(row.field, "row has no composite to read")
+        return row.field
+
+    def _content_widget(self, row, role):
+        """The control's own text box, when the control edits text of its own.
+
+        A spin box and both composites carry an editable ``QLineEdit`` whose digits are the
+        ink the row's name is read against; the toggle and the two combo lanes paint no
+        editable text, and those rows are compared through the face calibration instead.
+        """
+        if role == "spin":
+            return row.spin.lineEdit()
+        if role == "field":
+            first = row.field.findChild(QDoubleSpinBox)
+            self.assertIsNotNone(first, "the composite builds no editable box to read")
+            return first.lineEdit()
+        return None
+
+    def test_every_row_kind_reads_its_name_centred_on_its_control(self):
+        """The label's ink centre and the control's text ink centre agree within 1.5 px.
+
+        The comparison is written against the control's *text* ink -- the words the row edits
+        -- because the two sides must be the same ink class for the bound to mean the same
+        thing on every face the process can paint: the runner's offscreen face lays every
+        glyph in the top of its own line box, which puts any text 2 px above the chrome that
+        frames it while two texts agree to a fraction of a pixel.  The spin row's own box
+        measures that face skew in the same grab (its line edit's ink against its chrome's
+        ink) and calibrates the two controls that edit no text of their own -- the toggle
+        and the combo lanes -- so one 1.5 px bound covers every row kind.
+        """
+        # The face's text-versus-chrome skew, read off the spin row before the census walks.
+        spin_row = self.tab._rows["ground.size"]
+        self.tab.scroll.ensureWidgetVisible(spin_row.host, 0, ROW_H)
+        _pump(4)
+        img = self.tab.grab()
+        dpr = img.devicePixelRatio() or 1.0
+        chrome = _ink_row_band(img.toImage(), dpr, self.tab, spin_row.spin, 150)
+        words = _ink_row_band(img.toImage(), dpr, self.tab, spin_row.spin.lineEdit(), 190)
+        self.assertIsNotNone(
+            chrome,
+            "row ground.size painted no control ink inside the grab -- the census row was "
+            "never in front of the lens")
+        self.assertIsNotNone(words, "row ground.size painted no editable text to calibrate with")
+        face_offset = words[0] - chrome[0]
+        for name, role in self.CENSUS:
+            row = self.tab._rows[name]
+            self.assertIsNotNone(row, name)
+            self.assertIsNotNone(row.name_label, name)
+            control = self._band_control(row, role)
+            self.assertIsNotNone(control, name)
+            # A census row may sit below the fold: bring the row into the grab, then read it.
+            self.tab.scroll.ensureWidgetVisible(row.host, 0, ROW_H)
+            _pump(4)
+            img = self.tab.grab()
+            dpr = img.devicePixelRatio() or 1.0
+            label = _ink_row_band(img.toImage(), dpr, self.tab, row.name_label, 190)
+            band = _ink_row_band(img.toImage(), dpr, self.tab, control, 150)
+            self.assertIsNotNone(
+                label,
+                "row %s painted no name ink inside the grab -- the census row was never "
+                "in front of the lens" % name)
+            self.assertIsNotNone(
+                band,
+                "row %s painted no control ink inside the grab" % name)
+            host_centre = row.host.mapTo(self.tab, QPoint(0, 0)).y() + row.host.height() / 2.0
+            control_delta = band[0] - host_centre
+            self.assertLessEqual(
+                abs(control_delta), 1.5,
+                "row %s: its control paints %.2f px off the row's own centre, so the band the "
+                "name is read against moved and this case is no longer about the label"
+                % (name, control_delta))
+            content = self._content_widget(row, role)
+            if content is None:
+                delta = band[0] - label[0] + face_offset
+                shape = "the face-calibrated control ink (%.2f px face skew)" % face_offset
+            else:
+                words_band = _ink_row_band(img.toImage(), dpr, self.tab, content, 190)
+                self.assertIsNotNone(
+                    words_band,
+                    "row %s painted no editable text inside the grab" % name)
+                delta = words_band[0] - label[0]
+                shape = "the control's own text ink"
+            self.assertLessEqual(
+                abs(delta), 1.5,
+                "row %s (%s): the name's ink centre sits %.2f px away from %s "
+                "(label band %.1f..%.1f against control band %.1f..%.1f) -- the row "
+                "label is vertically mis-centred on its control"
+                % (name, role, delta, shape, label[1], label[2], band[1], band[2]))
+        self.assertQuietQt()
+
+    def test_the_name_band_spans_the_control_band_and_is_not_top_anchored(self):
+        """The mechanism's half that pixels cannot see: the label fills the band it centres on.
+
+        The ink case above catches the shipped mis-centring, but a label whose *text* is pushed
+        down by hand inside a top-anchored band would pass it.  So the geometry is read too,
+        over all fifty rows: the name column is exactly the :data:`ROW_BAND_H` band the row's
+        controls are built on, and its centre is the row host's centre -- the top anchor put a
+        taller band there and left its centred words 7 px below this line.
+        """
+        for name in params.names():
+            row = self.tab._rows[name]
+            label = row.name_label
+            self.assertIsNotNone(label, name)
+            self.assertEqual(ROW_BAND_H, label.height(), name)
+            label_centre = label.mapTo(row.host, QPoint(0, 0)).y() + label.height() / 2.0
+            self.assertAlmostEqual(
+                row.host.height() / 2.0, label_centre, places=0,
+                msg="row %s: the %d px name band is centred %.1f px off the row's centre -- "
+                    "the label is anchored to the content box again" % (
+                        name, ROW_BAND_H,
+                        abs(row.host.height() / 2.0 - label_centre)))
         self.assertQuietQt()
 
 

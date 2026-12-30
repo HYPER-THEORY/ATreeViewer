@@ -318,8 +318,9 @@ MARK_PX = 14
 #: out of column: one row adds a leading margin, the next inherits a spacing, and the left edge stops
 #: being a fact about the panel.  One constant, read by every row, is what makes it one again, and
 #: :meth:`AdvancedRenderTab._add_row` pairs it with an explicit ``Qt.AlignLeft | Qt.AlignVCenter`` on
-#: a band exactly :data:`ROW_H` tall, so the 50 descriptions share an edge and a baseline as well as a
-#: column.  ``tests/test_advrender_panel.py`` measures the built panel rather than trusting this.
+#: a band exactly :data:`ROW_BAND_H` tall -- the row's content box, the same band the controls are
+#: built on -- so the 50 descriptions share an edge, a centre line and a column.
+#: ``tests/test_advrender_panel.py`` measures the built panel rather than trusting this.
 LEFT_EDGE = 0
 #: A colour picker's chip is a value readout, so it takes the mark's box and no more.
 SWATCH_PX = 16
@@ -1415,10 +1416,12 @@ class AdvancedRenderTab(QWidget):
 
         The line is the geometry contract: :data:`ROW_INDENT` of air, a :data:`ROW_LABEL_W` name
         column, the controls, the way back, all inside a :data:`ROW_BAND_H` band.  The label is
-        pinned to ``Qt.AlignLeft | Qt.AlignVCenter`` inside a band exactly :data:`ROW_H` tall, so
-        every row starts on the same x and ends on the same x and reads as one column instead of
-        fifty separate widgets.  Alignment is a property of this method rather than of each spec,
-        so a row cannot drift out of column by carrying its own margin.
+        pinned to ``Qt.AlignLeft | Qt.AlignVCenter`` on a band exactly :data:`ROW_BAND_H` tall --
+        the row's content box, not the taller :data:`ROW_H` host, so the centred words ride the
+        same horizontal line the controls do.  Every row starts on the same x and ends on the same
+        x and reads as one column instead of fifty separate widgets.  Alignment is a property of
+        this method rather than of each spec, so a row cannot drift out of column by carrying its
+        own margin.
         """
         module = arp_params()
         row = _Row(spec.name, spec)
@@ -1442,9 +1445,17 @@ class AdvancedRenderTab(QWidget):
         name_tip = arp_strings.tip(tip or spec.name)
         name_label = _GateNameLabel(self, spec.name, spec.label, host)
         name_label.setFixedWidth(ROW_LABEL_W)
-        name_label.setFixedHeight(ROW_H)
+        name_label.setFixedHeight(ROW_BAND_H)
         name_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         name_label.setToolTip(name_tip)
+        # A box layout does not centre an item that overflows its cell: it clamps the item to the
+        # cell's top, and widget-level alignment is a no-op once the item is taller than the cell.
+        # The name used to carry a :data:`ROW_H` band inside the row's :data:`ROW_BAND_H` content
+        # box, so the clamped label sat on the content box's top edge and its centred words landed
+        # (ROW_H - ROW_BAND_H) / 2 px below the band every control on the row is built on.  Sizing
+        # the label to the content box makes the item fit the cell it is given, so the vertical
+        # centring actually happens and the name's text centre rides the same horizontal line the
+        # controls do while the column keeps its width and its edge.
         layout.addWidget(name_label)
         row.name_label = name_label
         row.tips.append((name_label, name_tip))
