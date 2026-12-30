@@ -1179,8 +1179,10 @@ class DockManager(QObject):
         panel set without asking which one owns the canvas.
 
         :data:`MIN_COLUMN_W` has always been arithmetic on the *ask* -- the comment beside it says
-        so -- and that is exactly why a panel whose rows now demand 650 px can take the frame to
-        93: the ask is fitted to the floors, and the frame's floor was its own chrome.  Writing
+        so -- and that is exactly why a panel whose rows demand more than the ask can take the
+        frame to its own chrome: the ask is fitted to the floors, and the frame's floor was its own
+        chrome.  (The Advanced Render rows demanded 650 px before ruling 10.116 gave the panel a
+        floor of its own; they ask 432 px of a 468 px dock today.)  Writing
         the floor on the dock is what makes it a fact the arrangement has to reckon with, on the
         same footing as the scroll area's :meth:`_apply_content_floor`.  ``max`` against the
         recorded base keeps a wider minimum somebody set on purpose from being shaved down here.
@@ -1220,8 +1222,9 @@ class DockManager(QObject):
         Tabification is only one of the two ways a dock shares a slot, and reading only that one
         under-asked the arrangement.  A *chain* sibling -- one stacked in the same column, or in the
         same row -- is not tabified and was invisible here, which is what made a measured
-        ``split_v`` ask ``[854, 501]`` of a column that really holds 650 px of Advanced Render rows:
-        the note then printed the unnamed ``650`` of ``the layout answers [705, 650] px`` because the
+        ``split_v`` ask ``[854, 501]`` of a column whose Advanced Render rows demanded 650 px
+        before ruling 10.116 (432 px now): the note then printed the unnamed demand of
+        ``the layout answers [705, 650] px`` because the
         code that asked had never seen the dock that demanded it.  So when the caller says which
         axis is being divided, this walks the panel set for the docks whose *span across that axis*
         is the panel's own -- same left edge and same width for a width split, same top edge and
@@ -1297,15 +1300,16 @@ class DockManager(QObject):
 
         The second half exists because a group's floor is a maximum over its members, and the member
         that sets it is usually not the one the note is written against.  In ``tabs`` the ARP column's
-        head is the outliner while the 650 px belongs to the Advanced Render rows behind it, and a
-        note that says ``'hierarchy:1' must keep 650 px for what it holds`` sends a reader to fix the
+        head is the outliner while the 468 px belongs to the Advanced Render rows behind it, and a
+        note that says ``'hierarchy:1' must keep 468 px for what it holds`` sends a reader to fix the
         wrong panel.  The name is only ever used for attribution inside one line; the number is the
         same one :meth:`_extent_floor` has always returned.
 
         :data:`MIN_COLUMN_W` is the product's floor for a panel column and stays arithmetic on the
         ask; the dock's own minimum is the binding one when it asks for more -- the outliner's
         toolbar folds no further than 274 px on this machine, while the Advanced Render rows push
-        their column to 650 -- and an ask under it is a promise the arrangement cannot keep.  The
+        their column to 468 (650 px before ruling 10.116 gave the panel its own floor) -- and an
+        ask under it is a promise the arrangement cannot keep.  The
         minimum read here is the group's, not just the head dock's, and the group now includes the
         chain siblings that share the column (:meth:`_group_members`).  A panel that hides its
         demand behind a scroll area has that minimum written down for it by
@@ -1339,7 +1343,9 @@ class DockManager(QObject):
         *Which* of them pays is a product decision, and it used to be made by the loop counter:
         walking ``range(len(shares))`` handed the whole bill to the first member with slack, and
         the 3D viewport is that member in every arrangement this class builds, so a panel asking
-        for 650 px of rows took the frame to its own chrome minimum of 93 px.  The donor is now
+        for 650 px of rows took the frame to its own chrome minimum of 93 px (measured before
+        ruling 10.116 wrote the panel's own floor; the shipped rows ask 432 px of a 468 px dock
+        today).  The donor is now
         whoever has the most room above their own floor, which is the member that can least claim
         the money was promised elsewhere; an exact tie goes to the *later* index for the same
         reason -- index 0 is the frame.  What is left over when every member sits on its floor is
@@ -1616,7 +1622,7 @@ class DockManager(QObject):
         ``owners`` is the tab id of the member whose content sets each group's floor, position for
         position with ``panels``.  A tabbed group is measured as one rectangle, so the head dock is
         usually *not* the one whose rows cost the room, and a note that says "the outliner must keep
-        650 px for what it holds" while the Advanced Render rows are what need it sends the reader to
+        468 px for what it holds" while the Advanced Render rows are what need it sends the reader to
         the wrong panel.  Where the two differ the clause names both, because the head is still the
         dock that is standing in the split.
 
@@ -2237,7 +2243,8 @@ class DockManager(QObject):
         coordinates and stops updating their geometry, so a background tab's own
         ``width()`` describes nothing anybody can see: measured on the four-panel
         ``tabs`` arrangement at a 1280 px window, the hidden material dock reported
-        1288 px -- wider than the window -- while the column it would occupy is 650 px.
+        1288 px -- wider than the window -- while the column it would occupy is 468 px,
+        the Advanced Render dock's own floor.
         ``isVisible`` does not separate them (every dock of a shown group reports
         visible, which is why the probe reads below had to use the origin), so the
         raised member is found the way the existing guards find it: the dock whose
