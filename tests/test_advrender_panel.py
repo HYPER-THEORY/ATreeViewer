@@ -16,12 +16,14 @@ dev8's controller lands it answers the same three names, which is why this file 
 change for it -- and why :meth:`TestChangesGoThroughTheSession
 .test_a_session_without_the_doors_is_reported_not_invented` pins the other case as well.
 
-The seven things these cases refuse to soften:
+The eight things these cases refuse to soften:
 
     * the panel is *never constructed* except from the Tabs menu, so no archive, no load and no
       reader can bring it back -- SPEC.md section 8 rules out "create then hide", and the second
       case in the first class measures why;
     * a title bar button hides and keeps the values, a tab close releases them;
+    * a heading folds the block it heads: a press hides its rows, the fold survives the release and
+      rebuild of a tab close, and a jump to a folded row opens the fold before it records a cursor;
     * a change is on screen only once the session has taken it, and a refusal puts the row back;
     * no ARP parameter is written to :class:`QSettings`, which holds dock layout and nothing else;
     * a row that cannot have an effect yet names the switch that gates it, and stays editable rather than greyed out;
@@ -50,7 +52,7 @@ if _PKG_ROOT not in sys.path:
 from PySide6.QtCore import (  # noqa: E402
     QEvent, QPointF, QSettings, Qt, qInstallMessageHandler,
 )
-from PySide6.QtGui import QMouseEvent  # noqa: E402
+from PySide6.QtGui import QKeyEvent, QMouseEvent  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QLabel, QMenu, QScrollArea, QSlider,
     QToolButton, QWidget,
@@ -59,16 +61,17 @@ from PySide6.QtWidgets import (  # noqa: E402
 from atreeviewer.cli import controller as controller_module  # noqa: E402
 from atreeviewer.cli._stub_renderer import StubRenderer  # noqa: E402
 from atreeviewer.render.advrender import params  # noqa: E402
-from atreeviewer.ui import advanced_render  # noqa: E402
+from atreeviewer.ui import advanced_render, arp_sections, arp_strings  # noqa: E402
 from atreeviewer.ui.advanced_render import (  # noqa: E402
     ACCUMULATION_KEY, ARP_EVENT, DOOR_LISTEN, DOOR_RESET, DOOR_SET, DOOR_STATE, DOOR_UNLISTEN,
     GATE_NOTE_LIMIT, INERT_NOTES,
     INERT_SUMMARY_TITLE, NO_LANE_CLAUSE, NO_LANE_NOTE, QUIET_KEYS, QUIET_NOTE_LIMIT,
     QUIET_REASON_LIMIT,
     QUIET_SUMMARY_TITLE, RENDER_SETTINGS_TITLE, SETTLING_SUMMARY_TITLE, SWALLOWED_ROWS, TAB_KIND,
-    AdvancedRenderTab, _single_line, bound_mark, quiet_mark, quiet_summary, row_object_name,
-    sections, settling_note,
+    AdvancedRenderTab, _single_line, bound_mark, fold_memory, quiet_mark, quiet_summary,
+    reset_fold_memory, row_object_name, sections, settling_note,
 )
+from atreeviewer.ui.dock_manager import ascii_slug  # noqa: E402
 from atreeviewer.ui.facade import FakeController  # noqa: E402
 from atreeviewer.ui.main_window import MainWindow, TAB_KINDS  # noqa: E402
 
@@ -224,6 +227,11 @@ class _PanelCase(unittest.TestCase):
 
     def setUp(self) -> None:
         _app()
+        # The fold memory outlives a panel by design (a rebuild is supposed to inherit it), so a
+        # case that folds would otherwise hand its fold to every case that follows.  Each starts
+        # on the table's own shape: everything open.
+        reset_fold_memory()
+        self.addCleanup(reset_fold_memory)
         #: Qt's own complaints (a widget warning, a delivered-wrapper error, an assertion) are
         # collected rather than printed, and the guard at the end of the case fails on them.  This
         # is the "no Qt errors during churn" half of the delivery claim.
@@ -469,7 +477,9 @@ class TestRowsComeFromTheTable(_PanelCase):
         """Three named groups, then one "Render Settings" body, in ``ARP_GROUPS`` order.
 
         The per group titles come from the owner's ``GROUP_TITLES``, so a renamed group moves the
-        heading instead of orphaning it; only the fold's own title is the panel's.
+        heading instead of orphaning it; only the fold's own title is the panel's.  The hierarchy has
+        two levels: a section whose own group repeats its title folds nothing extra, and every other
+        group under "Render Settings" is a subsection of it.
         """
         built = sections()
         self.assertEqual([params.GROUP_TITLES["master"], params.GROUP_TITLES["ground"],
@@ -481,10 +491,35 @@ class TestRowsComeFromTheTable(_PanelCase):
 
         window = self.open_window()
         tab = self.open_panel(window)
-        headings = [label.text() for label in tab.findChildren(QLabel)]
+        # A heading is painted by ``arp_sections.SectionHeader`` and owns no QLabel, so the titles
+        # come off the headers.  The sweep of label texts is the other half of the claim: it now
+        # names rows and notes only, never a heading.
+        headers = tab.findChildren(arp_sections.SectionHeader)
+        levels = {header.title(): header.level() for header in headers}
         for title in (params.GROUP_TITLES["master"], params.GROUP_TITLES["ground"],
                       params.GROUP_TITLES["light"], RENDER_SETTINGS_TITLE):
-            self.assertIn(title, headings, title)
+            self.assertEqual(arp_sections.SECTION_LEVEL, levels.get(title), title)
+        for group in params.ARP_GROUPS[3:]:
+            title = str(params.GROUP_TITLES.get(group, group))
+            if title != RENDER_SETTINGS_TITLE:
+                self.assertEqual(arp_sections.SUBSECTION_LEVEL, levels.get(title), title)
+        sections_text = [label.text() for label in tab.findChildren(QLabel)]
+        self.assertNotIn(params.GROUP_TITLES["shadow"], sections_text)
+        self.assertNotIn(RENDER_SETTINGS_TITLE, sections_text)
+        # The fold keys are the same hierarchy, read through the panel's own door, and the counts
+        # are the rows each press takes away.
+        keys = tab.section_keys()
+        self.assertEqual(len(levels), len(headers), keys)
+        self.assertEqual([params.GROUP_TITLES["master"], params.GROUP_TITLES["ground"],
+                          params.GROUP_TITLES["light"], RENDER_SETTINGS_TITLE],
+                         [key[0] for key in keys if len(key) == 1], keys)
+        self.assertEqual([str(params.GROUP_TITLES.get(group, group))
+                          for group in params.ARP_GROUPS[3:]
+                          if params.GROUP_TITLES.get(group, group) != RENDER_SETTINGS_TITLE],
+                         [key[1] for key in keys if len(key) == 2], keys)
+        for key in keys:
+            self.assertTrue(tab.section_rows(key), str(key))
+            self.assertTrue(tab.section_is_open(key), str(key))
         self.assertQuietQt()
 
     def test_the_control_shape_follows_the_kind(self):
@@ -519,12 +554,51 @@ class TestRowsComeFromTheTable(_PanelCase):
                 self.assertEqual(1, len(combos), name)
                 spec = params.spec(name)
                 self.assertEqual(len(spec.choices), combos[0].count(), name)
-                self.assertEqual(params.format_value(name, spec.choices[0]),
-                                 combos[0].itemText(0), name)
+                # The cell shows the caps an abbreviation should have had (10.113) and stores the
+                # token the CLI grammar and ``abi`` use, so the two halves are read apart.
+                for index, choice in enumerate(spec.choices):
+                    self.assertEqual(arp_strings.display_value(name, choice),
+                                     combos[0].itemText(index), name)
+                    self.assertEqual(params.format_value(name, combos[0].itemData(index)),
+                                     params.format_value(name, choice), name)
             else:
                 self.assertEqual(3, len(spins), name)
             self.assertEqual(1, len(_reset_marks(row)),
                              "{0} has no way back to its default".format(name))
+        self.assertQuietQt()
+
+    def test_the_vector_rows_share_one_column_grid(self):
+        """Defect 7: a direction's boxes sit under a colour's boxes, not beside them.
+
+        Every vector row pays for the picker chip's column -- the colour rows with the chip
+        itself, the direction row with a spacer of the same fixed size -- so the three cells of
+        ``light.dir`` start and end on the same x as those of ``ground.color``, and the float
+        row's number box ends on their right edge.  The comparison is row-local, and the equal
+        row widths measured here are what make it an absolute one.
+        """
+        window = self.open_window()
+        tab = self.open_panel(window)
+        window.resize(560, 780)
+        window.show()
+        _pump(8)
+        fields = {}
+        for name in ("ground.color", "light.color", "light.ambient", "light.dir"):
+            row = tab.row_widget(name)
+            field = row.findChild(QWidget, "arpVector_" + ascii_slug(name))
+            self.assertIsNotNone(field, name)
+            self.assertGreater(field.width(), 100, "{0} was never laid out".format(name))
+            self.assertEqual(tab.row_widget("ground.color").width(), row.width(), name)
+            fields[name] = field
+        ref = fields["ground.color"]
+        for name, field in fields.items():
+            self.assertEqual(ref.geometry().left(), field.geometry().left(), name)
+            self.assertEqual(ref.geometry().right(), field.geometry().right(), name)
+            widths = set(cell.width() for cell in field.cells)
+            self.assertEqual(1, len(widths), "{0} cells {1}".format(name, sorted(widths)))
+        spin = tab.row_widget("ground.size").findChild(QDoubleSpinBox)
+        self.assertIsNotNone(spin)
+        self.assertEqual(ref.geometry().right(), spin.geometry().right(),
+                         "the number box must end on the vector columns' right edge")
         self.assertQuietQt()
 
     def test_the_defaults_on_screen_are_the_tables_defaults(self):
@@ -558,6 +632,182 @@ class TestRowsComeFromTheTable(_PanelCase):
             self.assertIn(note, texts, note)
             self.assertTrue(note.isascii(), note)
             self.assertNotIn("\n", note, note)
+        self.assertQuietQt()
+
+
+# ---------------------------------------------------------------------------
+# two c: the headings fold, count, survive a rebuild, and never touch the session
+# ---------------------------------------------------------------------------
+
+class TestFoldsHideRowsAndRemember(_PanelCase):
+    """Defect 4 as a control, not as typography.
+
+    :class:`atreeviewer.ui.arp_sections.SectionHeader` shipped the button -- chevron, ink, count,
+    keyboard -- and these cases pin that the panel *wears* it: a press takes its rows out of the
+    list, a section takes its subsections out with it, every heading counts what its press hides,
+    the fold survives the release-and-rebuild of a tab close, a jump into a folded row opens the
+    fold before it records a cursor, and none of it costs a session command.
+    """
+
+    def _header(self, tab, text):
+        found = tab.findChild(arp_sections.SectionHeader,
+                              "arpHeading_" + ascii_slug(text, "section"))
+        self.assertIsInstance(found, arp_sections.SectionHeader, text)
+        return found
+
+    def _press(self, header) -> None:
+        """One pointer press in the strip -- the whole heading is the target, not an icon."""
+        event = QMouseEvent(QEvent.MouseButtonPress, QPointF(6.0, 6.0), QPointF(6.0, 6.0),
+                            QPointF(6.0, 6.0), Qt.LeftButton, Qt.NoButton, Qt.NoModifier)
+        header.mousePressEvent(event)
+
+    def test_a_press_on_a_heading_takes_its_rows_out_of_the_list(self):
+        tab = self.open_panel_on()
+        key = (params.GROUP_TITLES["ground"],)
+        header = self._header(tab, key[0])
+        rows = tab.section_rows(key)
+        self.assertTrue(rows, key)
+        for name in rows:
+            self.assertTrue(tab.row_widget(name).isVisibleTo(tab), name)
+        self._press(header)
+        self.assertFalse(header.is_expanded())
+        self.assertFalse(tab.section_is_open(key))
+        body = tab.findChild(QWidget, "arpBody_" + ascii_slug(key[0], "section"))
+        self.assertIsNotNone(body)
+        self.assertFalse(body.isVisibleTo(tab))
+        for name in rows:
+            self.assertFalse(tab.row_widget(name).isVisibleTo(tab), name)
+        # The heading itself keeps its line: a fold hides rows, it does not move the list.
+        self.assertTrue(header.isVisibleTo(tab))
+        self._press(header)
+        self.assertTrue(tab.section_is_open(key))
+        for name in rows:
+            self.assertTrue(tab.row_widget(name).isVisibleTo(tab), name)
+        self.assertQuietQt()
+
+    def test_a_press_on_a_section_takes_its_subsections_and_their_rows(self):
+        tab = self.open_panel_on()
+        section = (RENDER_SETTINGS_TITLE,)
+        subs = [key for key in tab.section_keys() if len(key) == 2]
+        self.assertTrue(subs)
+        self._press(self._header(tab, RENDER_SETTINGS_TITLE))
+        self.assertFalse(tab.section_is_open(section))
+        for key in subs:
+            self.assertFalse(tab.section_is_open(key), str(key))
+            for name in tab.section_rows(key):
+                self.assertFalse(tab.row_widget(name).isVisibleTo(tab), name)
+        # A subsection cannot be shown while its section is shut: opening it is remembered, not
+        # painted -- the rows come back with the section, and the section alone never lies.
+        first = subs[0]
+        self.assertFalse(tab.set_section_open(first, True))
+        self.assertTrue(self._header(tab, first[1]).is_expanded())
+        for name in tab.section_rows(first):
+            self.assertFalse(tab.row_widget(name).isVisibleTo(tab), name)
+        self.assertTrue(tab.set_section_open(section, True))
+        self.assertTrue(tab.section_is_open(first))
+        for name in tab.section_rows(first):
+            self.assertTrue(tab.row_widget(name).isVisibleTo(tab), name)
+        self.assertQuietQt()
+
+    def test_every_heading_counts_the_rows_its_press_hides(self):
+        tab = self.open_panel_on()
+        keys = tab.section_keys()
+        for key in keys:
+            header = self._header(tab, key[-1])
+            self.assertEqual(len(tab.section_rows(key)), header.count(), str(key))
+            self.assertGreater(header.count(), 0, str(key))
+            self.assertIn("%d rows" % header.count(), header.accessibleName(), str(key))
+        # Every row of the table sits under exactly one section, and a section counts what is
+        # under it -- subsection rows included, because closing the section hides those too.
+        top = [key for key in keys if len(key) == 1]
+        self.assertEqual(len(tab.parameter_names()),
+                         sum(len(tab.section_rows(key)) for key in top))
+        title_to_group = dict((str(params.GROUP_TITLES.get(g, g)), g)
+                              for g in params.ARP_GROUPS[3:])
+        for key in keys:
+            if len(key) == 2:
+                self.assertEqual(list(params.names_in_group(title_to_group[key[1]])),
+                                 tab.section_rows(key), str(key))
+        self.assertQuietQt()
+
+    def test_folding_costs_the_session_nothing_and_a_hidden_row_still_follows_it(self):
+        """The fold is navigation, and a shut section is hidden -- not disconnected.
+
+        The README states both halves: pressing a heading sends no command, and "the rows in a
+        collapsed section still follow the session's read-back".  The second is the one a fold
+        would silently break: a panel that stopped syncing hidden rows would display a state the
+        session no longer holds the moment somebody reopened the block.
+        """
+        session = _ArpSession()
+        window = self.open_window(session=session)
+        tab = self.open_panel(window)
+        key = (params.GROUP_TITLES["ground"],)
+        self._press(self._header(tab, key[0]))
+        logged = len(session.calls)
+        self._press(self._header(tab, key[0]))
+        self.assertEqual(logged, len(session.calls), "a fold wrote to the session")
+        self._press(self._header(tab, key[0]))
+        session.arp["ground.size"] = 3.0
+        self.assertTrue(tab.sync_from_session())
+        self.assertAlmostEqual(3.0, float(tab.raw_value("ground.size")),
+                               msg="the hidden row did not follow the session")
+        self.assertTrue(tab.set_section_open(key, True))
+        self.assertAlmostEqual(3.0, float(tab.raw_value("ground.size")))
+        self.assertQuietQt()
+
+    def test_the_fold_survives_the_release_and_rebuild_of_a_tab_close(self):
+        """Close releases the widget; the next open is a rebuild, and it opens the way it shut."""
+        window = self.open_window()
+        tab = self.open_panel(window)
+        key = (params.GROUP_TITLES["light"],)
+        self._press(self._header(tab, key[0]))
+        self.assertFalse(tab.section_is_open(key))
+        self.assertIs(False, fold_memory().get(key), fold_memory())
+        self.assertTrue(window.close_tab(self.arp_tab_id(window)))
+        _drain()
+        rebuilt = self.open_panel(window)
+        self.assertIsNot(tab, rebuilt)
+        self.assertFalse(rebuilt.section_is_open(key))
+        self.assertFalse(self._header(rebuilt, key[0]).is_expanded())
+        for name in rebuilt.section_rows(key):
+            self.assertFalse(rebuilt.row_widget(name).isVisibleTo(rebuilt), name)
+        # Opening it again moves the memory too -- the rebuild reads the same table, both ways.
+        self._press(self._header(rebuilt, key[0]))
+        self.assertIs(True, fold_memory().get(key))
+        self.assertTrue(window.close_tab(self.arp_tab_id(window)))
+        _drain()
+        third = self.open_panel(window)
+        self.assertTrue(third.section_is_open(key))
+        self.assertQuietQt()
+
+    def test_a_folded_jump_target_is_opened_before_the_cursor_is_recorded(self):
+        """The correctness point of the fold: focus on a hidden row is a lie about a cursor.
+
+        ``focus_gate`` used to write :attr:`AdvancedRenderTab.focused_gate` before asking Qt, and
+        a target behind a shut heading produced a recorded focus that never landed.  It now opens
+        the target's blocks first and records only what the window can show.
+        """
+        tab = self.open_panel_on(enable=True)
+        ground = (params.GROUP_TITLES["ground"],)
+        self._press(self._header(tab, ground[0]))
+        self.assertFalse(tab.section_is_open(ground))
+        self.assertEqual("ground.enable", tab.focus_gate("ground.color"))
+        self.assertTrue(tab.section_is_open(ground))
+        self.assertEqual("ground.enable", tab.focused_gate())
+        check = tab.row_widget("ground.enable").findChild(QCheckBox)
+        self.assertTrue(check.hasFocus() or tab.window().focusWidget() is check,
+                        "the fold opened but the cursor did not land")
+        self.assertQuietQt()
+
+    def test_the_keyboard_folds_the_same_block_the_mouse_does(self):
+        tab = self.open_panel_on()
+        key = (params.GROUP_TITLES["ground"],)
+        header = self._header(tab, key[0])
+        event = QKeyEvent(QEvent.KeyPress, Qt.Key_Space, Qt.NoModifier)
+        header.keyPressEvent(event)
+        self.assertFalse(tab.section_is_open(key))
+        header.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Return, Qt.NoModifier))
+        self.assertTrue(tab.section_is_open(key))
         self.assertQuietQt()
 
 
@@ -744,23 +994,35 @@ class TestInertRowsSayWhy(_PanelCase):
         self.assertQuietQt()
 
     def test_the_sentence_reaches_the_tooltip_the_reader_and_the_property(self):
-        """A panel is read four ways, so the reason is written in all four at once."""
+        """A panel is read four ways, so the reason is written in all four at once.
+
+        The tooltip is the one of the four that has a ceiling: :func:`arp_strings.tip` cuts a
+        sentence no whole words of which fit in 80 characters, so the claim here is that the reason
+        arrives at the front of the hover and that the *whole* sentence still reaches the reader and
+        the property untouched.
+        """
         tab = self.open_panel_on()
         for name in ("ground.size", "shadow.vsm_blur", "gtao.radius", "taa.jitter",
                      "smaa.threshold"):
             reason = tab.inert_reason(name)
+            spoken = arp_strings.tip(reason)
             self.assertTrue(reason, name)
             for widget in self._controls(tab, name):
-                self.assertTrue(widget.toolTip().startswith(reason),
+                self.assertTrue(widget.toolTip().startswith(spoken),
                                 "{0} tooltip does not open with the reason: {1}".format(
                                     name, widget.toolTip()[:80]))
                 self.assertFalse(widget.toolTip().endswith(" -- "),
                                  "{0} tooltip keeps a dangling separator".format(name))
+                self.assertLessEqual(len(widget.toolTip()), arp_strings.TIP_LIMIT, name)
                 self.assertEqual(reason, widget.accessibleDescription(), name)
-            # The name column always has a sentence of its own, so both halves are in order, and
-            # the second half is the folded one the row was built with, not a re-derivation.
-            self.assertEqual(reason + " -- " + _single_line(params.description(name)),
-                             self._row_text(tab, name).toolTip(), name)
+            # The name column always has a sentence of its own, so the reason keeps the front and
+            # the row's own words are the trimmed ``hint``, not the manual's ``description``.
+            hint = _single_line(params.hint(name))
+            marked = self._row_text(tab, name).toolTip()
+            self.assertEqual(arp_strings.compose_tip(reason, hint), marked, name)
+            self.assertNotEqual("", hint, name)
+            self.assertNotIn(_single_line(params.description(name)), marked,
+                             "{0} keeps the manual's paragraph in a hover".format(name))
             self.assertEqual(reason, tab.row_widget(name).property("arpInert"), name)
             self.assertEqual(tab.gate_of(name), tab.row_widget(name).property("arpGate"), name)
         self.assertQuietQt()
@@ -786,8 +1048,8 @@ class TestInertRowsSayWhy(_PanelCase):
         self.assertEqual("", label.accessibleDescription())
         for control in self._controls(tab, "gtao.radius"):
             self.assertNotIn("no effect while", control.toolTip(), control.objectName())
-        self.assertEqual(_single_line(params.description("gtao.radius")), label.toolTip())
-        self.assertIn(_single_line(params.description("gtao.radius")), slider.toolTip())
+        self.assertEqual(_single_line(params.hint("gtao.radius")), label.toolTip())
+        self.assertIn(_single_line(params.hint("gtao.radius")), slider.toolTip())
         self.assertEqual("", spin.toolTip(), "the mark left text where the row had no base tip")
         # ground.size was gated twice over, so it keeps a mark and only changes the sentence.
         still = tab.inert_reason("ground.size")
@@ -1033,20 +1295,32 @@ class TestQuietRowsSayWhy(_PanelCase):
         self.assertQuietQt()
 
     def test_the_sentence_reaches_every_way_a_row_is_read(self):
-        """Colour, tooltip, reader, property: a mark a person has to hover for is not an answer."""
+        """Colour, tooltip, reader, property: a mark a person has to hover for is not an answer.
+
+        The stand-in sentence runs past :data:`atreeviewer.ui.arp_strings.TIP_LIMIT`, so the hover is
+        the one lane that cannot carry it whole: ``compose_tip`` spends the blurb first and the
+        reason after that is cut at the last whole word.  The untouched sentence therefore has to
+        show in the reader lane and on the row's property, which is what the second half of this case
+        measures.
+        """
         _install_swallow(self)
         tab = self.open_panel_on(enable=True)
         reason = tab.quiet_reason("dfao.resolution")
         self.assertTrue(reason, "the installed entry bought no sentence at all")
+        spoken = arp_strings.tip(reason)
+        self.assertLess(len(spoken), len(reason), "the shipped sentence fits under the ceiling")
         for control in self._controls(tab, "dfao.resolution"):
-            self.assertTrue(control.toolTip().startswith(reason),
+            self.assertTrue(control.toolTip().startswith(spoken),
                             "{0} says {1}".format(control.metaObject().className(),
                                                   control.toolTip()[:60]))
+            self.assertLessEqual(len(control.toolTip()), arp_strings.TIP_LIMIT,
+                                 control.objectName())
             self.assertEqual(reason, control.accessibleDescription())
         label = self._row_text(tab, "dfao.resolution")
-        self.assertTrue(label.toolTip().startswith(reason + " -- "), label.toolTip())
-        self.assertIn(_single_line(params.description("dfao.resolution")), label.toolTip(),
-                      "the mark is added to the row's own words, not swapped for them")
+        self.assertEqual(spoken, label.toolTip(), label.toolTip())
+        self.assertEqual(reason, tab.row_widget("dfao.resolution").property("arpQuiet"))
+        self.assertNotIn(_single_line(params.description("dfao.resolution")), label.toolTip(),
+                         "the hover was never the place for the manual's paragraph")
         self.assertQuietQt()
 
     def test_a_quiet_row_keeps_its_colour_and_every_editor(self):
@@ -1094,14 +1368,18 @@ class TestQuietRowsSayWhy(_PanelCase):
         self.assertQuietQt()
 
     def test_turning_the_competing_lane_off_lifts_the_mark(self):
-        """The sentence is conditional on a switch, so it has to leave when that switch does."""
+        """The sentence is conditional on a switch, so it has to leave when that switch does.
+
+        What comes back is the row's own trimmed sentence -- the ``hint`` the row was built with, not
+        the ``description`` that only the ``arp <key>`` verb prints.
+        """
         _install_swallow(self)
         tab = self.open_panel_on(enable=True, **{"gtao.enable": False})
         self.assertEqual([], tab.quiet_rows(), tab.quiet_rows())
         self.assertEqual("", tab.quiet_reason("dfao.resolution"))
         self.assertEqual("", tab.witness_of("dfao.resolution"))
         self.assertEqual("", tab.row_widget("dfao.resolution").property("arpQuiet"))
-        self.assertEqual(_single_line(params.description("dfao.resolution")),
+        self.assertEqual(_single_line(params.hint("dfao.resolution")),
                          self._row_text(tab, "dfao.resolution").toolTip())
         for control in self._controls(tab, "dfao.resolution"):
             self.assertNotIn("no pixel yet", control.toolTip(), control.objectName())
@@ -1145,7 +1423,7 @@ class TestQuietRowsSayWhy(_PanelCase):
         self.assertTrue(tab.apply("tone.contrast", 1.0))
         self.assertFalse(tab.is_quiet("tone.contrast"))
         self.assertEqual("", tab.quiet_reason("tone.contrast"))
-        self.assertEqual(_single_line(params.description("tone.contrast")),
+        self.assertEqual(_single_line(params.hint("tone.contrast")),
                          self._row_text(tab, "tone.contrast").toolTip())
         self.assertQuietQt()
 
