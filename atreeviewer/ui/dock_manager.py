@@ -1602,7 +1602,7 @@ class DockManager(QObject):
             lead = "{0} could not be split into {1} px of {2}".format(names, asked, axis)
         parts: List[str] = []
         for index, found in replaced:
-            clause = ("'{0}' was left at {1} px of {2} by the ask that reached it and this "
+            clause = ("{0} was left at {1} px of {2} by the ask that reached it and this "
                       "arrangement lands it at {3} px: the recorded split outranks the one a caller "
                       "asked for".format(blamed(index), found, axis, asked[index]))
             if floors[index] and found <= floors[index] + BALANCE_SLACK_PX:
@@ -1611,11 +1611,11 @@ class DockManager(QObject):
                                floors[index]))
             parts.append(clause)
         for index, wanted in refused:
-            clause = ("'{0}' was asked by a caller to be {1} px of {2} and stands at {3} px: the ask "
+            clause = ("{0} was asked by a caller to be {1} px of {2} and stands at {3} px: the ask "
                       "never reached the screen, and what is on it is the arrangement's own "
                       "split".format(blamed(index), wanted, axis, got[index]))
             if floors[index] and wanted < floors[index]:
-                clause += ("; {0} px of that is the minimum the content of '{1}' refuses to give up, "
+                clause += ("; {0} px of that is the minimum {1} refuses to give up, "
                            "so an ask under it is answered with the floor and not with the "
                            "ask".format(floors[index], blamed(index)))
             parts.append(clause)
