@@ -131,31 +131,84 @@ def pyside_version():
         return ""
 
 
-def park_on_secondary(QtGui, widget):
-    """Move a shown top-level onto a secondary monitor; return ``"secondary NAME"``.
+def _capture_screen(QtGui):
+    """The screen a capture belongs on, with the note that says which one it actually was.
 
-    The standalone half of the rule in ``docs/CONTRACT.md`` 10.114: a test window never goes
-    over the primary screen.  Throwaway scripts import this rather than re-implementing the
-    search, so a hand-written repro parks the same way the harness does.  ``QtGui`` is passed
-    in because a script already holding PySide6 has it, and this tool keeps Qt out of module
-    scope so ``--help`` and the parser never import it.  With no secondary there is nowhere
-    to put the window, so it returns ``"primary NAME (no secondary screen)"`` and lets the
-    run proceed -- the caller records the string in its manifest.
+    Any secondary beats the primary; with a single screen there is nowhere to put the window,
+    so the note says ``primary`` and the caller decides whether that is acceptable -- it
+    usually is, because the geometry being measured does not depend on the monitor.
     """
     screens = list(QtGui.QGuiApplication.screens())
     primary = QtGui.QGuiApplication.primaryScreen()
     others = [s for s in screens if s is not primary]
     chosen = others[0] if others else primary
     if chosen is None:
-        return "none"
+        return None, "none"
+    if others:
+        return chosen, "secondary %s" % (chosen.name() or "?")
+    return chosen, "primary %s (no secondary screen)" % (chosen.name() or "?")
+
+
+def park_on_secondary(QtGui, widget):
+    """Move a shown top-level onto the capture screen; return ``"secondary NAME"``.
+
+    The half that applies after a window already exists.  Prefer ``show_on_secondary``: Qt
+    maps a fresh top-level on the primary screen the moment ``show()`` runs, so parking after
+    the fact relocates the flash instead of preventing it.  This remains for a script that has
+    already called ``show()`` and for the harness's own re-assertion.
+    """
+    from PySide6 import QtCore
+
+    chosen, note = _capture_screen(QtGui)
+    if chosen is None:
+        return note
     geo = chosen.geometry()
     # Parked at the screen's own origin plus a margin.  A left-hand secondary has a negative
     # x and Qt honours that, so the origin is not clamped to zero; the margin keeps the title
     # bar inside the screen, which a flush corner does not on every driver.
     widget.move(int(geo.x()) + PARK_MARGIN, int(geo.y()) + PARK_MARGIN)
-    if others:
-        return "secondary %s" % (chosen.name() or "?")
-    return "primary %s (no secondary screen)" % (chosen.name() or "?")
+    widget.setAttribute(QtCore.Qt.WA_DontShowOnScreen, True)
+    handle = widget.windowHandle()
+    if handle is not None:
+        handle.setScreen(chosen)
+    return note
+
+
+def show_on_secondary(QtGui, widget, turns=PUMP_SHOW):
+    """Show a capture window that never appears on any monitor, and say who owns it.
+
+    Rule 10.114 of ``docs/CONTRACT.md`` exists because a window flashing over the primary
+    display takes work away from the person whose panel is being measured.  Moving a window
+    after ``show()`` does not stop that: Qt creates and maps the native window at its default
+    position first, so every capture used to stamp one frame onto the main screen.  Arming
+    ``WA_DontShowOnScreen`` before ``show()`` is what actually removes it -- Qt still creates
+    the platform window, runs the layout and builds a backing store, so ``isVisible()`` stays
+    true and the panel gets the geometry a visible panel would have, while the platform window
+    reports itself unmapped and nothing is drawn anywhere.
+
+    The platform window is then pointed at the capture screen, because that is where its device
+    pixel ratio comes from: this machine's primary is DPR 1.75 and its secondary 1.0, so a
+    run that skipped this step would silently grab at the wrong density and hand back numbers
+    that are 1.75x away from every other run.  The note names the screen for the manifest.
+    """
+    from PySide6 import QtCore
+
+    chosen, note = _capture_screen(QtGui)
+    if chosen is not None:
+        widget.setAttribute(QtCore.Qt.WA_DontShowOnScreen, True)
+        geo = chosen.geometry()
+        widget.move(int(geo.x()) + PARK_MARGIN, int(geo.y()) + PARK_MARGIN)
+    widget.show()
+    app = QtGui.QGuiApplication.instance()
+    for _ in range(int(turns)):
+        app.processEvents()
+    if chosen is not None:
+        handle = widget.windowHandle()
+        if handle is not None:
+            handle.setScreen(chosen)
+            for _ in range(4):
+                app.processEvents()
+    return note
 
 
 class Harness(object):
@@ -165,6 +218,9 @@ class Harness(object):
         self.args = args
         self.argv = list(argv if argv is not None else sys.argv[1:])
         self.skips = []
+        #: Whether the capture window was actually mapped; rule 10.114 wants this False.
+        self.mapped = None
+        self.screen_note = None
         self.files = []
         self.app = None
         self.qss = ""
@@ -221,26 +277,41 @@ class Harness(object):
             self.app.processEvents()
 
     def park(self, widget):
-        """Move a shown top-level onto a secondary monitor, so the capture never covers the desk.
+        """Move a top-level onto the capture screen and record what it landed on.
 
-        A panel measured on top of the person's own editor is a panel nobody can trust: the
-        grab is fine either way, but the flash of a window over live work is not.  The search
-        lives in module-level ``park_on_secondary`` so a throwaway script parks identically;
-        this wrapper only adds the event pump the harness needs and the manifest note.  With
-        one screen there is nowhere to put it, so the run says ``primary`` and carries on
-        rather than refusing -- the geometry is screen-independent at this DPR, and the
-        manifest records which screen was chosen so a differing secondary DPR is not read as
-        a change in the panel.
+        Idempotent, and safe before or after ``show()`` -- a fresh top-level should go through
+        ``show_parked`` instead, because the attribute that keeps a window unmapped has to be
+        set before Qt creates the native window.  The search itself lives in module-level
+        ``park_on_secondary`` so a throwaway script parks identically.
         """
         try:
             note = park_on_secondary(self.QtGui, widget)
-            if note != "none":
+            if widget.isVisible():
                 self.pump(PUMP_SHOW)
+            handle = widget.windowHandle()
+            self.mapped = bool(handle.isVisible()) if handle is not None else None
             self.screen_note = note
             return note
         except Exception as exc:
             self.skip("park on secondary", exc)
             return "unknown"
+
+    def show_parked(self, widget):
+        """Show a capture window the only way rule 10.114 allows: never mapped on a screen.
+
+        Parking after ``show()`` moves the window but does not unmap it -- Qt builds the native
+        window at its default position on the primary screen the instant ``show()`` runs, so
+        every capture used to stamp one frame onto the desk it was meant to avoid.  Setting
+        ``WA_DontShowOnScreen`` before the window exists removes the flash instead: the widget
+        still becomes visible as far as Qt is concerned, so its layout runs and the grab is the
+        real panel, while the platform window maps nowhere.
+        """
+        try:
+            widget.setAttribute(self.QtCore.Qt.WA_DontShowOnScreen, True)
+        except Exception as exc:
+            self.skip("keep the capture window unmapped", exc)
+        widget.show()
+        return self.park(widget)
 
     def clear_focus(self, tab):
         """Drop the focus ring so two runs of one layout save the same pixels.
@@ -489,8 +560,8 @@ class Harness(object):
             return run, {}
         try:
             tab.resize(int(width), int(height))
-            tab.show()
-            run["screen"] = self.park(tab)
+            run["screen"] = self.show_parked(tab)
+            run["mapped"] = self.mapped
             self.pump(PUMP_SHOW)
             dpr = float(tab.devicePixelRatio()) or 1.0
             run["device_pixel_ratio"] = round(dpr, 4)
@@ -606,8 +677,7 @@ class Harness(object):
                 info["screen_clamp_relieved"] = bool(not tab.isVisible())
                 info["taller_than_screen"] = bool(
                     tab.height() > int(tab.screen().geometry().height()))
-            tab.show()
-            self.park(tab)
+            self.show_parked(tab)
             self.pump(PUMP_SETTLE)
             return info
         except Exception as exc:
@@ -725,8 +795,8 @@ class Harness(object):
         try:
             tab = self.AdvancedRenderTab(controller=None)
             tab.resize(int(width), int(height))
-            tab.show()
-            block["screen"] = self.park(tab)
+            block["screen"] = self.show_parked(tab)
+            block["mapped"] = self.mapped
             self.pump(10)
             block["device_pixel_ratio"] = round(float(tab.devicePixelRatio()) or 1.0, 4)
             for screen in self.QtGui.QGuiApplication.screens():
@@ -865,12 +935,12 @@ class Harness(object):
                 print("  w%-4d nothing measured (%s)" % (run["width"], run.get("error", "-")))
                 continue
             print("  w%-4d viewport %4d | max demand %4d (%s / %s) | over panel %d/%d"
-                  " | over viewport %d/%d | fits_all %s | hidden %d | screen %s" % (
+                  " | over viewport %d/%d | fits_all %s | hidden %d | screen %s | mapped %s" % (
                       run["width"], over["viewport_width"], over["max_demand"],
                       over["worst_key"], over["worst_kind"], over["rows_over_panel"],
                       over["rows"], over["rows_over_viewport"], over["rows"],
                       over["fits_all"], over.get("rows_hidden", 0),
-                      run.get("screen", "-")))
+                      run.get("screen", "-"), run.get("mapped", "-")))
             for item in over["widest_demands"][:6]:
                 print("        %-26s %-9s demand %4d given %4d" % (
                     item["key"], item["kind"], item["demand"], item["given"]))
