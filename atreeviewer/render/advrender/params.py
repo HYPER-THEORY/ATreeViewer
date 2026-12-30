@@ -115,13 +115,18 @@ VECTOR_EPSILON = 1e-6
 HINT_LIMIT = 80
 
 #: Characters a parameter's ``label`` may spend.  The label is the row's name in the panel's
-#: name column, a column the owner has pinned to 150 pixels (``ROW_LABEL_W`` in
-#: :mod:`atreeviewer.ui.advanced_render` ships 148 of them today).  That is a phrase rather
-#: than a sentence: what a row moves is the label's job, and why or by how much is the
-#: hint's.  ``enable`` at 22 is the row that sets the ceiling -- the master switch names the
-#: pipeline it switches because the panel's own
-#: heading is the only other place the phrase appears -- and :mod:`atreeviewer.ui.arp_strings`
-#: is what keeps a longer name off the screen rather than ``params`` shortening it to jargon.
+#: name column, and that column is the 150 pixels the owner pinned -- ``ROW_LABEL_W`` in
+#: :mod:`atreeviewer.ui.advanced_render`, the same width
+#: :data:`atreeviewer.ui.material_editor.ROW_LABEL_W` ships.  A character ceiling stands in
+#: for the pixel one because this module must not know about fonts: measured on the built panel
+#: (secondary screen, DPR 1.0, the shipped theme's 12 px Segoe UI), the widest label the table
+#: carries is ``enable`` at 22 characters and 131 pixels, so the ceiling is 19 px from the edge
+#: of its column and no row is cut.  A label is therefore a phrase rather than a sentence: what
+#: a row moves is the label's job, and why or by how much is the hint's.  ``enable`` at 22 is
+#: the row that sets the ceiling -- the master switch names the pipeline it switches because the
+#: panel's own heading is the only other place the phrase appears -- and
+#: :mod:`atreeviewer.ui.arp_strings` is what keeps a longer name off the screen rather than
+#: ``params`` shortening it to jargon.
 LABEL_LIMIT = 22
 
 #: The analytic ground plane is not a node. The visibility buffer still has to name it,
@@ -347,8 +352,10 @@ ARP_PARAMS = (
        "inside ARP: it is not picked, not boxed, and not in any debug overlay.",
        hint="Adds a flat floor plane at the bottom of the scene."),
     # The section word stays because the panel has a second colour row: ``light.color`` sits
-    # 329 px of body below this one, inside the 781 px the viewport shows, so a bare
-    # ``Colour`` on both rows is one control read twice.  Measured on the secondary screen.
+    # 329 px of body below this one, inside the 756 px one screenful of the viewport shows, so
+    # a bare ``Colour`` on both rows is one control read twice.  Measured on the built panel,
+    # secondary screen at DPR 1.0, tab 420x780 (row pitch 42 px, this row's name label at body
+    # y 154, ``light.color`` at 483).
     _v("ground.color", GROUP_GROUND, "Ground Colour", (0.42, 0.42, 0.44),
        desc="Display-referred albedo of the analytic plane. Lit like a surface, so a "
             "white plane under full light clips.",
