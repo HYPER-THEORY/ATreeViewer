@@ -69,6 +69,7 @@ from atreeviewer.ui.hierarchy_outline import (  # noqa: E402
     HierarchyOutline, HierarchyOutlineDelegate, HierarchyOutlineModel, HierarchyOutlineTab,
     row_height, row_minimum, row_zones,
 )
+from atreeviewer.ui.advanced_render import AdvancedRenderTab  # noqa: E402
 from atreeviewer.ui.main_window import MainWindow, _first_supported_file  # noqa: E402
 import atreeviewer.ui.main_window as ui_main  # noqa: E402  (for the dialog seams)
 # The two panels' own modules, for the wheel guards that name a class instead of a behaviour.
@@ -7813,6 +7814,94 @@ class TestWheelHandsOnAcrossPanels(unittest.TestCase):
         for combo in combos:
             self.assertIs(type(combo), ui_overlay.HudComboBox,
                           "the HUD builds a %s" % type(combo).__name__)
+
+    def _arp(self) -> AdvancedRenderTab:
+        """The Advanced Render panel, shown, at a width where its rows lay out whole.
+
+        ``controller=None`` is the documented "no session yet" state: the rows come up on the
+        table's defaults and no notch here can reach a renderer, which keeps this guard about
+        the widget and not about the bridge.
+        """
+        tab = AdvancedRenderTab(controller=None)
+        self.addCleanup(_destroy, tab)
+        tab.resize(480, 780)
+        tab.show()
+        _pump(8)
+        return tab
+
+    def test_the_arp_panel_hands_the_wheel_past_every_control(self):
+        """Fifty rows inside a scroll area, and every editable one passes the notch on.
+
+        The panel is the longest list in the application and the one the 10.113 wheel clause was
+        written for: a slider answers a notch by moving the value it stands for, and a float row
+        mirrors that value into a command.  The walk is over the live tree, so a control nobody
+        thought to list -- the vector cell, the count dropdown -- still has to answer.
+        """
+        tab = self._arp()
+        walked = 0
+        for widget in tab.findChildren(QWidget):
+            if not isinstance(widget, _EDITABLE_KINDS) or not widget.isVisible():
+                continue
+            walked += 1
+            handler = type(widget).wheelEvent
+            qual = getattr(handler, "__qualname__", "") or ""
+            module = getattr(handler, "__module__", "") or ""
+            if qual == "QWidget.wheelEvent":
+                continue
+            self.assertNotIn(qual, _QT_STEPPING_WHEELS,
+                             "arp: a %s resolves the wheel to Qt's %s"
+                             % (type(widget).__name__, qual))
+            self.assertTrue(module.startswith("atreeviewer.ui."),
+                            "arp: a %s answers the wheel with %s, which this repository did "
+                            "not write" % (type(widget).__name__, qual))
+        # Measured on this tree: 28 sliders, 28 fields, 4 vector rows x 3 cells, 6 dropdowns and
+        # the line edits inside every spin -- a walk under 100 did not reach the rows at all.
+        self.assertGreaterEqual(walked, 100,
+                                "the walk saw %d editable widgets, not the arp panel" % walked)
+
+    def test_a_notch_over_an_arp_slider_field_cell_or_choice_changes_nothing(self):
+        """The behaviour, not the class list: values stay, the notch stays unaccepted.
+
+        An unaccepted event is the whole point -- it is Qt's condition for handing the notch to
+        the parent, and the parent chain here ends at the panel's own scroll area.  The focus
+        policy is read with it because ``Qt.WheelFocus`` is the same complaint's quieter half:
+        the caret landing in a row nobody meant to edit, in a dock whose focused widget decides
+        what ``Ctrl+W`` closes.
+        """
+        tab = self._arp()
+        row = tab.row_widget("ground.size")
+        slider = row.findChild(QSlider)
+        field = row.findChild(QAbstractSpinBox)
+        self.assertIsNotNone(slider, "the float row built no slider to aim at")
+        self.assertIsNotNone(field, "the float row built no field to aim at")
+        before = (int(slider.value()), float(field.value()))
+        for widget in (slider, field):
+            event = _send_wheel(widget, self._centre(widget), 1)
+            _pump(4)
+            self.assertFalse(event.isAccepted(),
+                             "the %s swallowed the notch instead of passing it on"
+                             % type(widget).__name__)
+        self.assertEqual(before, (int(slider.value()), float(field.value())),
+                         "a notch over the float row moved it")
+        cell = tab.row_widget("ground.color").findChildren(QAbstractSpinBox)[2]
+        was = float(cell.value())
+        event = _send_wheel(cell, self._centre(cell), -1)
+        _pump(4)
+        self.assertFalse(event.isAccepted(), "the vector cell swallowed the notch")
+        self.assertEqual(was, float(cell.value()), "a notch over the Z cell stepped it")
+        combo = tab.row_widget("shadow.mode").findChild(QComboBox)
+        index = combo.currentIndex()
+        event = _send_wheel(combo, self._centre(combo), 1)
+        _pump(4)
+        self.assertFalse(event.isAccepted(), "the mode dropdown swallowed the notch")
+        self.assertEqual(index, combo.currentIndex(), "a notch over the dropdown moved it")
+        for label, widget in (("slider", slider), ("field", field),
+                              ("cell", cell), ("combo", combo)):
+            policy = int(widget.focusPolicy())
+            self.assertFalse(policy & (int(Qt.WheelFocus) & ~int(Qt.StrongFocus)),
+                             "the arp %s still lets the wheel move the cursor" % label)
+            self.assertTrue(policy & int(Qt.StrongFocus),
+                            "the arp %s lost its keyboard with the wheel bit" % label)
 
 
 # ---------------------------------------------------------------------------

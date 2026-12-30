@@ -16,12 +16,14 @@ dev8's controller lands it answers the same three names, which is why this file 
 change for it -- and why :meth:`TestChangesGoThroughTheSession
 .test_a_session_without_the_doors_is_reported_not_invented` pins the other case as well.
 
-The seven things these cases refuse to soften:
+The eight things these cases refuse to soften:
 
     * the panel is *never constructed* except from the Tabs menu, so no archive, no load and no
       reader can bring it back -- SPEC.md section 8 rules out "create then hide", and the second
       case in the first class measures why;
     * a title bar button hides and keeps the values, a tab close releases them;
+    * a heading folds the block it heads: a press hides its rows, the fold survives the release and
+      rebuild of a tab close, and a jump to a folded row opens the fold before it records a cursor;
     * a change is on screen only once the session has taken it, and a refusal puts the row back;
     * no ARP parameter is written to :class:`QSettings`, which holds dock layout and nothing else;
     * a row that cannot have an effect yet names the switch that gates it, and stays editable rather than greyed out;
@@ -50,7 +52,7 @@ if _PKG_ROOT not in sys.path:
 from PySide6.QtCore import (  # noqa: E402
     QEvent, QPointF, QSettings, Qt, qInstallMessageHandler,
 )
-from PySide6.QtGui import QMouseEvent  # noqa: E402
+from PySide6.QtGui import QKeyEvent, QMouseEvent  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QLabel, QMenu, QScrollArea, QSlider,
     QToolButton, QWidget,
@@ -66,9 +68,10 @@ from atreeviewer.ui.advanced_render import (  # noqa: E402
     INERT_SUMMARY_TITLE, NO_LANE_CLAUSE, NO_LANE_NOTE, QUIET_KEYS, QUIET_NOTE_LIMIT,
     QUIET_REASON_LIMIT,
     QUIET_SUMMARY_TITLE, RENDER_SETTINGS_TITLE, SETTLING_SUMMARY_TITLE, SWALLOWED_ROWS, TAB_KIND,
-    AdvancedRenderTab, _single_line, bound_mark, quiet_mark, quiet_summary, row_object_name,
-    sections, settling_note,
+    AdvancedRenderTab, _single_line, bound_mark, fold_memory, quiet_mark, quiet_summary,
+    reset_fold_memory, row_object_name, sections, settling_note,
 )
+from atreeviewer.ui.dock_manager import ascii_slug  # noqa: E402
 from atreeviewer.ui.facade import FakeController  # noqa: E402
 from atreeviewer.ui.main_window import MainWindow, TAB_KINDS  # noqa: E402
 
@@ -224,6 +227,11 @@ class _PanelCase(unittest.TestCase):
 
     def setUp(self) -> None:
         _app()
+        # The fold memory outlives a panel by design (a rebuild is supposed to inherit it), so a
+        # case that folds would otherwise hand its fold to every case that follows.  Each starts
+        # on the table's own shape: everything open.
+        reset_fold_memory()
+        self.addCleanup(reset_fold_memory)
         #: Qt's own complaints (a widget warning, a delivered-wrapper error, an assertion) are
         # collected rather than printed, and the guard at the end of the case fails on them.  This
         # is the "no Qt errors during churn" half of the delivery claim.
@@ -559,6 +567,40 @@ class TestRowsComeFromTheTable(_PanelCase):
                              "{0} has no way back to its default".format(name))
         self.assertQuietQt()
 
+    def test_the_vector_rows_share_one_column_grid(self):
+        """Defect 7: a direction's boxes sit under a colour's boxes, not beside them.
+
+        Every vector row pays for the picker chip's column -- the colour rows with the chip
+        itself, the direction row with a spacer of the same fixed size -- so the three cells of
+        ``light.dir`` start and end on the same x as those of ``ground.color``, and the float
+        row's number box ends on their right edge.  The comparison is row-local, and the equal
+        row widths measured here are what make it an absolute one.
+        """
+        window = self.open_window()
+        tab = self.open_panel(window)
+        window.resize(560, 780)
+        window.show()
+        _pump(8)
+        fields = {}
+        for name in ("ground.color", "light.color", "light.ambient", "light.dir"):
+            row = tab.row_widget(name)
+            field = row.findChild(QWidget, "arpVector_" + ascii_slug(name))
+            self.assertIsNotNone(field, name)
+            self.assertGreater(field.width(), 100, "{0} was never laid out".format(name))
+            self.assertEqual(tab.row_widget("ground.color").width(), row.width(), name)
+            fields[name] = field
+        ref = fields["ground.color"]
+        for name, field in fields.items():
+            self.assertEqual(ref.geometry().left(), field.geometry().left(), name)
+            self.assertEqual(ref.geometry().right(), field.geometry().right(), name)
+            widths = set(cell.width() for cell in field.cells)
+            self.assertEqual(1, len(widths), "{0} cells {1}".format(name, sorted(widths)))
+        spin = tab.row_widget("ground.size").findChild(QDoubleSpinBox)
+        self.assertIsNotNone(spin)
+        self.assertEqual(ref.geometry().right(), spin.geometry().right(),
+                         "the number box must end on the vector columns' right edge")
+        self.assertQuietQt()
+
     def test_the_defaults_on_screen_are_the_tables_defaults(self):
         """No control is initialised by hand, so the display cannot disagree with the CLI verb."""
         window = self.open_window()
@@ -590,6 +632,182 @@ class TestRowsComeFromTheTable(_PanelCase):
             self.assertIn(note, texts, note)
             self.assertTrue(note.isascii(), note)
             self.assertNotIn("\n", note, note)
+        self.assertQuietQt()
+
+
+# ---------------------------------------------------------------------------
+# two c: the headings fold, count, survive a rebuild, and never touch the session
+# ---------------------------------------------------------------------------
+
+class TestFoldsHideRowsAndRemember(_PanelCase):
+    """Defect 4 as a control, not as typography.
+
+    :class:`atreeviewer.ui.arp_sections.SectionHeader` shipped the button -- chevron, ink, count,
+    keyboard -- and these cases pin that the panel *wears* it: a press takes its rows out of the
+    list, a section takes its subsections out with it, every heading counts what its press hides,
+    the fold survives the release-and-rebuild of a tab close, a jump into a folded row opens the
+    fold before it records a cursor, and none of it costs a session command.
+    """
+
+    def _header(self, tab, text):
+        found = tab.findChild(arp_sections.SectionHeader,
+                              "arpHeading_" + ascii_slug(text, "section"))
+        self.assertIsInstance(found, arp_sections.SectionHeader, text)
+        return found
+
+    def _press(self, header) -> None:
+        """One pointer press in the strip -- the whole heading is the target, not an icon."""
+        event = QMouseEvent(QEvent.MouseButtonPress, QPointF(6.0, 6.0), QPointF(6.0, 6.0),
+                            QPointF(6.0, 6.0), Qt.LeftButton, Qt.NoButton, Qt.NoModifier)
+        header.mousePressEvent(event)
+
+    def test_a_press_on_a_heading_takes_its_rows_out_of_the_list(self):
+        tab = self.open_panel_on()
+        key = (params.GROUP_TITLES["ground"],)
+        header = self._header(tab, key[0])
+        rows = tab.section_rows(key)
+        self.assertTrue(rows, key)
+        for name in rows:
+            self.assertTrue(tab.row_widget(name).isVisibleTo(tab), name)
+        self._press(header)
+        self.assertFalse(header.is_expanded())
+        self.assertFalse(tab.section_is_open(key))
+        body = tab.findChild(QWidget, "arpBody_" + ascii_slug(key[0], "section"))
+        self.assertIsNotNone(body)
+        self.assertFalse(body.isVisibleTo(tab))
+        for name in rows:
+            self.assertFalse(tab.row_widget(name).isVisibleTo(tab), name)
+        # The heading itself keeps its line: a fold hides rows, it does not move the list.
+        self.assertTrue(header.isVisibleTo(tab))
+        self._press(header)
+        self.assertTrue(tab.section_is_open(key))
+        for name in rows:
+            self.assertTrue(tab.row_widget(name).isVisibleTo(tab), name)
+        self.assertQuietQt()
+
+    def test_a_press_on_a_section_takes_its_subsections_and_their_rows(self):
+        tab = self.open_panel_on()
+        section = (RENDER_SETTINGS_TITLE,)
+        subs = [key for key in tab.section_keys() if len(key) == 2]
+        self.assertTrue(subs)
+        self._press(self._header(tab, RENDER_SETTINGS_TITLE))
+        self.assertFalse(tab.section_is_open(section))
+        for key in subs:
+            self.assertFalse(tab.section_is_open(key), str(key))
+            for name in tab.section_rows(key):
+                self.assertFalse(tab.row_widget(name).isVisibleTo(tab), name)
+        # A subsection cannot be shown while its section is shut: opening it is remembered, not
+        # painted -- the rows come back with the section, and the section alone never lies.
+        first = subs[0]
+        self.assertFalse(tab.set_section_open(first, True))
+        self.assertTrue(self._header(tab, first[1]).is_expanded())
+        for name in tab.section_rows(first):
+            self.assertFalse(tab.row_widget(name).isVisibleTo(tab), name)
+        self.assertTrue(tab.set_section_open(section, True))
+        self.assertTrue(tab.section_is_open(first))
+        for name in tab.section_rows(first):
+            self.assertTrue(tab.row_widget(name).isVisibleTo(tab), name)
+        self.assertQuietQt()
+
+    def test_every_heading_counts_the_rows_its_press_hides(self):
+        tab = self.open_panel_on()
+        keys = tab.section_keys()
+        for key in keys:
+            header = self._header(tab, key[-1])
+            self.assertEqual(len(tab.section_rows(key)), header.count(), str(key))
+            self.assertGreater(header.count(), 0, str(key))
+            self.assertIn("%d rows" % header.count(), header.accessibleName(), str(key))
+        # Every row of the table sits under exactly one section, and a section counts what is
+        # under it -- subsection rows included, because closing the section hides those too.
+        top = [key for key in keys if len(key) == 1]
+        self.assertEqual(len(tab.parameter_names()),
+                         sum(len(tab.section_rows(key)) for key in top))
+        title_to_group = dict((str(params.GROUP_TITLES.get(g, g)), g)
+                              for g in params.ARP_GROUPS[3:])
+        for key in keys:
+            if len(key) == 2:
+                self.assertEqual(list(params.names_in_group(title_to_group[key[1]])),
+                                 tab.section_rows(key), str(key))
+        self.assertQuietQt()
+
+    def test_folding_costs_the_session_nothing_and_a_hidden_row_still_follows_it(self):
+        """The fold is navigation, and a shut section is hidden -- not disconnected.
+
+        The README states both halves: pressing a heading sends no command, and "the rows in a
+        collapsed section still follow the session's read-back".  The second is the one a fold
+        would silently break: a panel that stopped syncing hidden rows would display a state the
+        session no longer holds the moment somebody reopened the block.
+        """
+        session = _ArpSession()
+        window = self.open_window(session=session)
+        tab = self.open_panel(window)
+        key = (params.GROUP_TITLES["ground"],)
+        self._press(self._header(tab, key[0]))
+        logged = len(session.calls)
+        self._press(self._header(tab, key[0]))
+        self.assertEqual(logged, len(session.calls), "a fold wrote to the session")
+        self._press(self._header(tab, key[0]))
+        session.arp["ground.size"] = 3.0
+        self.assertTrue(tab.sync_from_session())
+        self.assertAlmostEqual(3.0, float(tab.raw_value("ground.size")),
+                               msg="the hidden row did not follow the session")
+        self.assertTrue(tab.set_section_open(key, True))
+        self.assertAlmostEqual(3.0, float(tab.raw_value("ground.size")))
+        self.assertQuietQt()
+
+    def test_the_fold_survives_the_release_and_rebuild_of_a_tab_close(self):
+        """Close releases the widget; the next open is a rebuild, and it opens the way it shut."""
+        window = self.open_window()
+        tab = self.open_panel(window)
+        key = (params.GROUP_TITLES["light"],)
+        self._press(self._header(tab, key[0]))
+        self.assertFalse(tab.section_is_open(key))
+        self.assertIs(False, fold_memory().get(key), fold_memory())
+        self.assertTrue(window.close_tab(self.arp_tab_id(window)))
+        _drain()
+        rebuilt = self.open_panel(window)
+        self.assertIsNot(tab, rebuilt)
+        self.assertFalse(rebuilt.section_is_open(key))
+        self.assertFalse(self._header(rebuilt, key[0]).is_expanded())
+        for name in rebuilt.section_rows(key):
+            self.assertFalse(rebuilt.row_widget(name).isVisibleTo(rebuilt), name)
+        # Opening it again moves the memory too -- the rebuild reads the same table, both ways.
+        self._press(self._header(rebuilt, key[0]))
+        self.assertIs(True, fold_memory().get(key))
+        self.assertTrue(window.close_tab(self.arp_tab_id(window)))
+        _drain()
+        third = self.open_panel(window)
+        self.assertTrue(third.section_is_open(key))
+        self.assertQuietQt()
+
+    def test_a_folded_jump_target_is_opened_before_the_cursor_is_recorded(self):
+        """The correctness point of the fold: focus on a hidden row is a lie about a cursor.
+
+        ``focus_gate`` used to write :attr:`AdvancedRenderTab.focused_gate` before asking Qt, and
+        a target behind a shut heading produced a recorded focus that never landed.  It now opens
+        the target's blocks first and records only what the window can show.
+        """
+        tab = self.open_panel_on(enable=True)
+        ground = (params.GROUP_TITLES["ground"],)
+        self._press(self._header(tab, ground[0]))
+        self.assertFalse(tab.section_is_open(ground))
+        self.assertEqual("ground.enable", tab.focus_gate("ground.color"))
+        self.assertTrue(tab.section_is_open(ground))
+        self.assertEqual("ground.enable", tab.focused_gate())
+        check = tab.row_widget("ground.enable").findChild(QCheckBox)
+        self.assertTrue(check.hasFocus() or tab.window().focusWidget() is check,
+                        "the fold opened but the cursor did not land")
+        self.assertQuietQt()
+
+    def test_the_keyboard_folds_the_same_block_the_mouse_does(self):
+        tab = self.open_panel_on()
+        key = (params.GROUP_TITLES["ground"],)
+        header = self._header(tab, key[0])
+        event = QKeyEvent(QEvent.KeyPress, Qt.Key_Space, Qt.NoModifier)
+        header.keyPressEvent(event)
+        self.assertFalse(tab.section_is_open(key))
+        header.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Return, Qt.NoModifier))
+        self.assertTrue(tab.section_is_open(key))
         self.assertQuietQt()
 
 

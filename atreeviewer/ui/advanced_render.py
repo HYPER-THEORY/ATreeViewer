@@ -67,11 +67,15 @@ Sections come from the table, not from a list here
 
     The headings are :class:`atreeviewer.ui.arp_sections.SectionHeader` widgets, so each one
     folds: a press takes its rows out of the list and :meth:`AdvancedRenderTab.section_keys`
-    is the door a caller uses to ask what is there.  A section and its sub-sections are two
-    levels of the same object, differing only in ink and indent, which is what lets the
-    hierarchy read as the table's rather than as this file's opinion of it.  Folding costs a
-    row nothing it already had -- the indent, the band and the right edge belong to the row,
-    so a shut section is the same list with the lines taken out.
+    is the door a caller uses to ask what is there.  Each heading wears the count of rows its
+    press hides on its right edge, and the fold survives a rebuild: a panel released by
+    :meth:`MainWindow.close_tab` and built again on the next click opens every block in the
+    state the person left it, from a process-memory table (:data:`_FOLD_MEMORY`) -- fold state
+    is layout, not a parameter value, so the no-QSettings rule still holds.  A section and its
+    sub-sections are two levels of the same object, differing only in ink and indent, which is
+    what lets the hierarchy read as the table's rather than as this file's opinion of it.
+    Folding costs a row nothing it already had -- the indent, the band and the right edge belong
+    to the row, so a shut section is the same list with the lines taken out.
 
 One line per row, and what that costs
     A row is :data:`ROW_INDENT` of heading air, a :data:`ROW_LABEL_W` name column, the
@@ -83,7 +87,10 @@ One line per row, and what that costs
     the roughly 80 px left after the label -- so :class:`_VectorField` is one widget holding
     three buttonless cells behind one shared arrow strip it paints itself.  The cells are
     laid out by hand in :meth:`_VectorField.resizeEvent` because a box layout cannot divide a
-    remainder evenly and the three boxes have to read as one control of equal thirds.
+    remainder evenly and the three boxes have to read as one control of equal thirds.  Every
+    vector row pays for the picker chip's column whether it has a chip or not -- a direction
+    row carries a spacer where a colour row's swatch sits -- so the four vector fields span one
+    x range and their X, Y and Z boxes form four rows of three aligned columns.
 
 Why the tab is lazily created instead of created and hidden
     SPEC 8 and the measured behaviour of :meth:`.dock_manager.DockManager.restore`: the
@@ -329,6 +336,27 @@ def sections() -> List[Tuple[str, Tuple[str, ...]]]:
     if tail:
         out.append((RENDER_SETTINGS_TITLE, tail))
     return out
+
+
+#: The last fold state the panel was left in, per block.  A closed tab is *released*, not hidden
+#: (ruling 10.42), and the next Tabs menu click builds the panel from the table again -- so without
+#: this the fold a person set would die with the widget they never asked to destroy.  Fold state is
+#: layout, not a parameter value: the no-QSettings rule (SPEC 8, "never persisted between runs")
+#: keeps its force because this dict is process memory, empty at every launch, and because nothing
+#: here is a value the session or the renderer can read.  A renamed group title from
+#: ``params.GROUP_TITLES`` simply orphans its old entry, which costs one forgotten fold and no lie.
+_FOLD_MEMORY: Dict[Tuple[str, ...], bool] = {}
+
+
+def fold_memory() -> Dict[Tuple[str, ...], bool]:
+    """A copy of the remembered fold states, for a test or a snapshot reader."""
+    return dict(_FOLD_MEMORY)
+
+
+def reset_fold_memory() -> None:
+    """Forget every remembered fold.  The panel's own tests call it between cases, because a
+    shared module dict would otherwise make one case's collapse another case's starting state."""
+    _FOLD_MEMORY.clear()
 
 
 def row_object_name(name: str) -> str:
@@ -1206,6 +1234,12 @@ class AdvancedRenderTab(QWidget):
         module = arp_params()
         for heading, groups in sections():
             self._add_section(heading, groups)
+        # A heading prints the count of rows its press takes away, and that number only exists
+        # once every row has been recorded -- hence here rather than in :meth:`_add_block`.
+        # A section counts everything under it (its subsections' rows included, because closing
+        # the section hides those too); a subsection counts only its own rows.
+        for block in self._sections.values():
+            block["header"].set_count(len(block["rows"]))
         self._add_inert_notes()
         self._add_gate_note()
         self._add_quiet_note()
@@ -1251,6 +1285,10 @@ class AdvancedRenderTab(QWidget):
         into.addWidget(body)
         self._sections[key] = {"header": header, "body": body, "rows": [], "parent": under}
         header.toggled.connect(lambda on, which=key: self.set_section_open(which, on))
+        # The rebuild case: a panel built after a close comes back the way the person left it.
+        # ``set_section_open`` is the one door that moves both halves, and it records nothing new
+        # here -- the memory already holds this value, which is where it came from.
+        self.set_section_open(key, _FOLD_MEMORY.get(key, True))
         return body
 
     def _add_row(self, spec: Any, heading: str = "", title: str = "",
@@ -1360,6 +1398,16 @@ class AdvancedRenderTab(QWidget):
                     lambda _checked=False, n=spec.name: self._on_pick_color(n))
                 row.swatch = swatch
                 layout.insertWidget(1, swatch)
+            else:
+                # The column claim of defect 7: a direction row wears a swatch-width spacer where
+                # a colour row's picker chip sits, so every vector field on the panel spans the
+                # same x range.  Without it the direction's field starts 22 px earlier, its three
+                # cells come out wider than the colour rows', and the X and Y columns of the two
+                # kinds of row sit beside each other instead of under each other.
+                spacer = QWidget(host)
+                spacer.setObjectName("arpSwatchSpacer_" + ascii_slug(spec.name))
+                spacer.setFixedSize(SWATCH_PX + 6, ROW_BAND_H)
+                layout.insertWidget(1, spacer)
         # Every control that can carry a gate sentence keeps the sentence the table wrote for
         # it, collected once here while the base tooltips are the only ones they have.
         for widget in row.editors():
@@ -1484,6 +1532,7 @@ class AdvancedRenderTab(QWidget):
         state = bool(on)
         block["header"].set_expanded(state)
         block["body"].setVisible(state)
+        _FOLD_MEMORY[tuple(key)] = state
         return self.section_is_open(key)
 
     def toggle_section(self, key: Tuple[str, ...]) -> bool:
