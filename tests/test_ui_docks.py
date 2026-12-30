@@ -1260,27 +1260,41 @@ class TestPanelWidthFloor(unittest.TestCase):
         tab = self._arp()
         try:
             demand = self._demand(tab)
-            # The body asks for the widest row it has, so the rows to take away are *every* row at
-            # that width -- on a branch where three of them tie, hiding one changes nothing.
-            widths = dict((key, int(tab._rows[key].host.minimumSizeHint().width()))
-                          for key in tab._order)
-            top = max(widths.values())
-            widest = [key for key, one in widths.items() if one == top]
-            rest = [one for one in widths.values() if one < top]
-            self.assertTrue(rest, "no row is narrower than the widest, so nothing can be taken away")
-            for key in widest:
-                tab._rows[key].host.setVisible(False)
+            # The body asks for the widest thing it holds, and that figure is usually a tie: several
+            # rows reach the same width at once, and on a branch with sections a heading or a note
+            # line holds it after the rows are gone.  So the parts to take away are read off the
+            # body's own layout -- every widget in it, nested boxes included -- and all of those at
+            # the maximum go off screen together.
+            parts = []
+            queue = [tab.host.layout()]
+            while queue:
+                box = queue.pop()
+                for index in range(box.count()):
+                    item = box.itemAt(index)
+                    child = item.widget() if item is not None else None
+                    if child is None:
+                        if item is not None and item.layout() is not None:
+                            queue.append(item.layout())
+                        continue
+                    parts.append(child)
+            widths = [int(one.minimumSizeHint().width()) for one in parts]
+            top = max(widths)
+            holders = [one for one, wide in zip(parts, widths) if wide == top]
+            self.assertTrue(any(wide < top for wide in widths),
+                            "every part of the body asks for one width, so none can be taken away")
+            for one in holders:
+                one.setVisible(False)
             _settle(30.0, 8)
             self.assertLess(tab.row_floor_width(), demand,
-                            "taking the widest row off screen left the demand where it was")
+                            "the demand stood where it was with the widest parts of the body gone")
             self.assertEqual(int(tab.scroll.minimumWidth()), tab.row_floor_width(),
                              "the written floor did not follow the rows down")
             tab.hide()
             _pump(4)
             tab.show()
             _pump(12)
-            for key in widest:
-                tab._rows[key].host.setVisible(True)
+            for one in holders:
+                one.setVisible(True)
             _settle(30.0, 8)
             self.assertGreaterEqual(self._demand(tab), demand,
                                     "the rows did not come back to what they demanded")
