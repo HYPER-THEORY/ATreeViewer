@@ -446,7 +446,7 @@ class DisplayTokenTest(unittest.TestCase):
     def test_an_abbreviation_reads_in_caps(self):
         # The complaint 10.113 answers: the Shadow Filter row was the one place in the panel
         # that printed lower case, while the heading over the AO groups printed their caps
-        # straight out of params.GROUP_TITLES.  The two lanes now agree.
+        # straight out of params.GROUP_TITLES.
         params = _arp_params()
         self.assertEqual(arp_strings.display_token("pcf"), "PCF")
         self.assertEqual(arp_strings.display_token("gtao"), params.GROUP_TITLES["gtao"])
